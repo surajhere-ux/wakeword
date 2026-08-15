@@ -1,91 +1,179 @@
-"""
-Model exporter — converts trained PyTorch model to ONNX format
-for fast, lightweight inference via onnxruntime.
+"""ONNX export.
+
+The exported graph ends in a sigmoid, so the runtime contract is unchanged
+even though the PyTorch module now returns logits. The front-end spec is
+written next to the model as a sidecar; the detector reads it so a model is
+never run against features it was not trained on.
 """
 
-import os
+from __future__ import annotations
+
 import json
+import os
+from pathlib import Path
+from typing import Optional
+
 import numpy as np
 import torch
-from pathlib import Path
 
-from model.architecture import build_crnn_attention_model
-from utils.audio_utils import load_config
+from model.architecture import WakeWordAdvanced, WakeWordProbability, load_checkpoint
+from utils.audio_utils import frontend_from_config, load_config, save_frontend_spec
 from utils.logger import get_logger
 
 logger = get_logger("model.exporter")
 
+
 class ModelExporter:
-    """Exports trained PyTorch models to ONNX for production inference."""
+    """Converts a trained checkpoint into a deployable ONNX model."""
 
     def __init__(self, config_path: str = "config.yaml"):
-        self.config = load_config(config_path)
         self.config_path = config_path
+        self.config = load_config(config_path)
         self.models_dir = Path(self.config["paths"]["models_dir"])
+        self.spec = frontend_from_config(self.config)
 
-    def export_to_onnx(self, model_path: str = None, output_path: str = None) -> str:
-        if model_path is None:
-            model_path = str(self.models_dir / "best_model.pt")
-        if output_path is None:
-            output_path = str(self.models_dir / "wake_word.onnx")
-            
-        logger.info(f"Loading PyTorch model from {model_path}")
-        
-        model = build_crnn_attention_model(self.config_path)
-        model.load_state_dict(torch.load(model_path, weights_only=True, map_location='cpu'))
+    def export_to_onnx(self, model_path: Optional[str] = None,
+                       output_path: Optional[str] = None, ctx=None) -> dict:
+        model_path = model_path or str(self.models_dir / "best_model.pt")
+        output_path = output_path or str(self.models_dir / "wake_word.onnx")
+
+        if ctx:
+            ctx.log(f"Loading {Path(model_path).name}")
+
+        model = WakeWordAdvanced(self.config)
+        load_checkpoint(model, model_path, map_location="cpu")
         model.eval()
-        
-        # PyTorch takes (B, 151, 80, 1) to perfectly match TF input shape expectations in detector
-        dummy_input = torch.randn(1, 151, 80, 1, dtype=torch.float32)
-        
-        logger.info(f"Converting to ONNX with input shape: {dummy_input.shape}")
-        
+
+        exportable = WakeWordProbability(model).eval()
+
+        n_frames = self.spec["n_frames"]
+        n_mels = self.spec["n_mels"]
+        dummy = torch.randn(1, n_frames, n_mels, 1, dtype=torch.float32)
+
+        if ctx:
+            ctx.log(f"Exporting ONNX with input shape (batch, {n_frames}, {n_mels}, 1)")
+
         torch.onnx.export(
-            model,
-            dummy_input,
+            exportable,
+            dummy,
             output_path,
             export_params=True,
             opset_version=13,
             do_constant_folding=True,
-            input_names=['mel_input'],
-            output_names=['output'],
-            dynamic_axes={'mel_input': {0: 'batch_size'}, 'output': {0: 'batch_size'}}
+            input_names=["mel_input"],
+            output_names=["output"],
+            dynamic_axes={"mel_input": {0: "batch_size"}, "output": {0: "batch_size"}},
         )
-        
-        logger.info(f"ONNX model saved to {output_path}")
-        
-        self._validate_onnx(model, output_path, dummy_input)
-        
-        return output_path
 
-    def _validate_onnx(self, pt_model, onnx_path: str, dummy_input: torch.Tensor):
-        import onnxruntime as ort
-        logger.info("Validating ONNX model against PyTorch model...")
-        
-        pt_pred = pt_model(dummy_input).detach().numpy().flatten()
-        
-        sess = ort.InferenceSession(onnx_path)
-        input_name = sess.get_inputs()[0].name
-        onnx_pred = sess.run(None, {input_name: dummy_input.numpy()})[0].flatten()
-        
-        max_diff = np.abs(pt_pred - onnx_pred).max()
-        logger.info(f"Max difference PyTorch vs ONNX: {max_diff:.8f}")
-        
-        if max_diff < 1e-4:
-            logger.info(" ONNX validation passed")
-        else:
-            logger.warning(f" ONNX validation: max diff = {max_diff:.6f} (may be acceptable)")
+        self._write_metadata(output_path)
 
-    def get_model_info(self, onnx_path: str = None) -> dict:
-        import onnxruntime as ort
-        if onnx_path is None:
-            onnx_path = str(self.models_dir / "wake_word.onnx")
-            
-        sess = ort.InferenceSession(onnx_path)
-        
-        info = {
-            "inputs": [{"name": i.name, "shape": i.shape, "type": i.type} for i in sess.get_inputs()],
-            "outputs": [{"name": o.name, "shape": o.shape, "type": o.type} for o in sess.get_outputs()],
-            "file_size_kb": os.path.getsize(onnx_path) / 1024,
-        }
+        # The spec travels with the model. Without it the detector cannot know
+        # whether this model expects PCEN or raw log-mel dB.
+        sidecar = Path(output_path).with_suffix(".frontend.json")
+        save_frontend_spec(self.spec, sidecar)
+
+        validation = self._validate(exportable, output_path, dummy)
+        info = self.get_model_info(output_path)
+        info["validation"] = validation
+        info["frontend"] = self.spec
+        info["sidecar"] = str(sidecar)
+
+        if ctx:
+            ctx.log(
+                f"Exported {info['file_size_kb']:.0f} KB "
+                f"(max PyTorch/ONNX difference {validation['max_diff']:.2e})"
+            )
+        logger.info("ONNX model written to %s", output_path)
         return info
+
+    def _write_metadata(self, output_path: str) -> None:
+        """Embed provenance so a stray .onnx file is still identifiable."""
+        try:
+            import onnx
+
+            model = onnx.load(output_path)
+            entries = {
+                "wake_word": self.config["wake_word"]["phrase"],
+                "frontend_version": str(self.spec["version"]),
+                "normalization": str(self.spec["normalization"]),
+                "n_frames": str(self.spec["n_frames"]),
+                "n_mels": str(self.spec["n_mels"]),
+                "sample_rate": str(self.spec["sample_rate"]),
+                "output": "probability",
+            }
+            for key, value in entries.items():
+                entry = model.metadata_props.add()
+                entry.key = key
+                entry.value = value
+            onnx.save(model, output_path)
+        except ImportError:
+            logger.debug("onnx package not installed; skipping metadata embedding")
+        except Exception as exc:
+            logger.warning("Could not embed ONNX metadata: %s", exc)
+
+    def _validate(self, torch_model, onnx_path: str, dummy: torch.Tensor) -> dict:
+        import onnxruntime as ort
+
+        with torch.no_grad():
+            expected = torch_model(dummy).numpy().ravel()
+
+        session = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
+        actual = session.run(
+            None, {session.get_inputs()[0].name: dummy.numpy()}
+        )[0].ravel()
+
+        max_diff = float(np.abs(expected - actual).max())
+        ok = max_diff < 1e-4
+        (logger.info if ok else logger.warning)(
+            "ONNX validation %s (max diff %.3e)", "passed" if ok else "FAILED", max_diff
+        )
+        return {"passed": ok, "max_diff": max_diff}
+
+    def quantize(self, onnx_path: Optional[str] = None,
+                 output_path: Optional[str] = None, ctx=None) -> dict:
+        """Dynamic INT8 quantization -- smaller and faster on CPU.
+
+        Optional: check the accuracy of the quantized model before switching
+        the detector to it.
+        """
+        from onnxruntime.quantization import QuantType, quantize_dynamic
+
+        onnx_path = onnx_path or str(self.models_dir / "wake_word.onnx")
+        output_path = output_path or str(self.models_dir / "wake_word.int8.onnx")
+
+        if ctx:
+            ctx.log("Quantizing to INT8")
+        quantize_dynamic(onnx_path, output_path, weight_type=QuantType.QUInt8)
+
+        sidecar = Path(onnx_path).with_suffix(".frontend.json")
+        if sidecar.exists():
+            save_frontend_spec(
+                json.loads(sidecar.read_text(encoding="utf-8")),
+                Path(output_path).with_suffix(".frontend.json"),
+            )
+
+        before = os.path.getsize(onnx_path) / 1024
+        after = os.path.getsize(output_path) / 1024
+        if ctx:
+            ctx.log(f"INT8 model {after:.0f} KB (was {before:.0f} KB)")
+        return {"path": output_path, "size_kb": after, "original_size_kb": before}
+
+    @staticmethod
+    def get_model_info(onnx_path: str) -> dict:
+        import onnxruntime as ort
+
+        session = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
+        meta = session.get_modelmeta().custom_metadata_map or {}
+        return {
+            "path": onnx_path,
+            "inputs": [
+                {"name": i.name, "shape": i.shape, "type": i.type}
+                for i in session.get_inputs()
+            ],
+            "outputs": [
+                {"name": o.name, "shape": o.shape, "type": o.type}
+                for o in session.get_outputs()
+            ],
+            "file_size_kb": round(os.path.getsize(onnx_path) / 1024, 1),
+            "metadata": meta,
+        }

@@ -1,226 +1,394 @@
-"""
-Dataset builder — orchestrates synthesis, augmentation, feature extraction,
-and train/val/test splitting into ready-to-train numpy arrays.
+"""Dataset assembly: sources -> augmentation -> features -> train/val/test.
+
+Two structural changes from the first version:
+
+**Memory.** Features used to accumulate in a Python list and then become one
+``np.array`` -- 2.7 GB for the last build, and it grows with every clip you
+record. Splits are now decided up front and written straight into
+memory-mapped arrays, so peak RAM stays flat no matter how much data exists.
+
+**Labels.** Clips come from :class:`ClipRepository` with unambiguous content
+labels, instead of re-deriving intent from detector-outcome labels at build
+time.
 """
 
-import asyncio
-import numpy as np
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
 from pathlib import Path
-from tqdm import tqdm
-import sqlite3
-from sklearn.model_selection import train_test_split, GroupShuffleSplit
+from typing import Optional
 
-from utils.logger import get_logger
-from utils.audio_utils import load_config, compute_mel_from_config, pad_or_trim
-from data_generator.synthesizer import WakeWordSynthesizer
+import numpy as np
+import soundfile as sf
+
 from data_generator.augmentor import AudioAugmentor
+from data_generator.noise_corpus import NoiseCorpus
+from data_store import ClipRepository
+from utils.audio_utils import Frontend, frontend_from_config, load_config, pad_or_trim
+from utils.logger import get_logger
 
 logger = get_logger("data_gen.builder")
 
 
-class DatasetBuilder:
-    """End-to-end dataset creation: synthesize → augment → features → split."""
+@dataclass
+class Source:
+    """One piece of source audio and how many variants to make from it."""
 
-    def __init__(self, config_path: str = "config.yaml"):
+    path: Optional[Path]
+    label: int
+    group: str
+    augmentations: int
+    kind: str = "npy"           # npy | wav | synthetic
+    audio: Optional[np.ndarray] = field(default=None, repr=False)
+
+    @property
+    def count(self) -> int:
+        return 1 + self.augmentations
+
+
+class DatasetBuilder:
+    """Turns every available source of audio into model-ready arrays."""
+
+    def __init__(self, config_path: str = "config.yaml", repo: Optional[ClipRepository] = None):
+        self.config_path = config_path
         self.config = load_config(config_path)
+
         self.sr = self.config["audio"]["sample_rate"]
-        self.target_samples = int(self.sr * self.config["data_generation"]["target_duration_s"])
-        
+        self.frontend = Frontend(frontend_from_config(self.config))
+        self.n_samples = self.frontend.n_samples
+        self.n_frames = self.frontend.n_frames
+        self.n_mels = self.frontend.n_mels
+
         self.data_dir = Path(self.config["paths"]["data_dir"])
         self.processed_dir = self.data_dir / "processed"
         self.processed_dir.mkdir(parents=True, exist_ok=True)
-        
-        self.synthesizer = WakeWordSynthesizer(config_path)
-        self.augmentor = AudioAugmentor(config_path)
 
-    async def step1_synthesize(self) -> dict:
-        """Generate raw audio samples via TTS."""
-        logger.info("--- Step 1: Synthesizing audio samples ---")
-        return await self.synthesizer.generate_all()
+        self.repo = repo
+        gen_cfg = self.config["data_generation"]
+        bg_cfg = gen_cfg.get("background_noise", {})
+        self.noise = NoiseCorpus(bg_cfg.get("noise_dir", "data/noise"), self.sr)
+        self.augmentor = AudioAugmentor(config=self.config, noise=self.noise, seed=1234)
 
-    def step2_augment_and_extract(self) -> dict:
-        """Augment samples and extract mel spectrograms."""
-        logger.info("--- Step 2: Augmenting & extracting features ---")
-        
-        positive_dir = self.data_dir / "positive"
-        negative_dir = self.data_dir / "negative"
-        
-        all_features = []
-        all_labels = []
-        all_groups = []
-        
-        # Process positive samples
-        pos_files = sorted(positive_dir.glob("*.npy"))
-        logger.info(f"Processing {len(pos_files)} positive samples (+ augmentations)")
-        
-        for f in tqdm(pos_files, desc="Positive features"):
-            audio = np.load(f)
-            audio = pad_or_trim(audio, self.target_samples)
-            
-            # Original
-            mel = compute_mel_from_config(audio, self.config)
-            all_features.append(mel)
-            all_labels.append(1)
-            group_name = f.stem.split('_')[1] if len(f.stem.split('_')) > 1 else "unknown"
-            all_groups.append(group_name)
-            
-            # Augmented variants
-            aug_count = self.config["data_generation"]["augmentations_per_sample"]
-            for aug_audio in self.augmentor.generate_augmented_batch(audio, n=aug_count):
-                aug_audio = pad_or_trim(aug_audio, self.target_samples)
-                mel_aug = compute_mel_from_config(aug_audio, self.config)
-                all_features.append(mel_aug)
-                all_labels.append(1)
-                all_groups.append(group_name)
-        
-        # Process negative samples (with fewer augmentations)
-        neg_files = sorted(negative_dir.glob("*.npy"))
-        logger.info(f"Processing {len(neg_files)} negative samples (+ augmentations)")
-        
-        neg_aug_count = max(1, aug_count // 2)
-        for f in tqdm(neg_files, desc="Negative features"):
-            audio = np.load(f)
-            audio = pad_or_trim(audio, self.target_samples)
-            
-            mel = compute_mel_from_config(audio, self.config)
-            all_features.append(mel)
-            all_labels.append(0)
-            group_name = f.stem.split('_')[1] if len(f.stem.split('_')) > 1 else "unknown"
-            all_groups.append(group_name)
-            
-            for aug_audio in self.augmentor.generate_augmented_batch(audio, n=neg_aug_count):
-                aug_audio = pad_or_trim(aug_audio, self.target_samples)
-                mel_aug = compute_mel_from_config(aug_audio, self.config)
-                all_features.append(mel_aug)
-                all_labels.append(0)
-                all_groups.append(group_name)
-        
-        # Process Active Learning Data (from dashboard)
-        db_path = self.data_dir / "live" / "metadata.db"
-        if db_path.exists():
-            logger.info("Processing Active Learning samples from live database...")
-            conn = sqlite3.connect(db_path)
-            c = conn.cursor()
-            c.execute("SELECT audio_path, candidate_type, label FROM clips WHERE label IN ('correct', 'false_positive', 'missed')")
-            rows = c.fetchall()
-            conn.close()
-            
-            live_pos = 0
-            live_neg = 0
-            for row in tqdm(rows, desc="Active Learning features"):
-                audio_path, c_type, label = row
-                
-                # Determine ground truth label based on user review
-                if label == 'missed':
-                    y = 1
-                elif label == 'false_positive':
-                    y = 0
-                elif label == 'correct':
-                    y = 1 if c_type == 'triggered' else 0
-                else:
-                    continue
-                
-                try:
-                    import soundfile as sf
-                    audio, _ = sf.read(audio_path)
-                    audio = pad_or_trim(audio, self.target_samples)
-                    
-                    # Add original
-                    mel = compute_mel_from_config(audio, self.config)
-                    all_features.append(mel)
-                    all_labels.append(y)
-                    all_groups.append("live_user")
-                    if y == 1: live_pos += 1
-                    else: live_neg += 1
-                    
-                    # Heavily augment live data so it competes with synthetic volume
-                    aug_count = 15 if y == 1 else 5  # Heavily augment missed (positive) samples
-                    for aug_audio in self.augmentor.generate_augmented_batch(audio, n=aug_count):
-                        aug_audio = pad_or_trim(aug_audio, self.target_samples)
-                        mel_aug = compute_mel_from_config(aug_audio, self.config)
-                        all_features.append(mel_aug)
-                        all_labels.append(y)
-                        all_groups.append("live_user")
-                        if y == 1: live_pos += 1
-                        else: live_neg += 1
-                        
-                except Exception as e:
-                    logger.warning(f"Skipping {audio_path}: {e}")
-                    
-            logger.info(f"Added {live_pos} live positive and {live_neg} live negative samples.")
-        
-        features = np.array(all_features, dtype=np.float32)
-        labels = np.array(all_labels, dtype=np.int32)
-        groups = np.array(all_groups)
-        
-        logger.info(f"Total samples: {len(labels)} | Positive: {labels.sum()} | Negative: {(1-labels).sum()}")
-        
-        return {"features": features, "labels": labels, "groups": groups}
+        self.aug_per_sample = int(gen_cfg["augmentations_per_sample"])
+        self.noise_only_count = int(bg_cfg.get("noise_only_negatives", 0))
 
-    def step3_split_and_save(self, features: np.ndarray, labels: np.ndarray, groups: np.ndarray) -> dict:
-        """Split into train/val/test and save as .npy files using GroupShuffleSplit."""
-        logger.info("--- Step 3: Splitting and saving dataset ---")
-        
-        val_split = self.config["training"]["validation_split"]
-        test_split = self.config["training"]["test_split"]
-        
-        # First split: train+val vs test
-        gss = GroupShuffleSplit(n_splits=1, test_size=test_split, random_state=42)
-        trainval_idx, test_idx = next(gss.split(features, labels, groups))
-        
-        X_trainval = features[trainval_idx]
-        y_trainval = labels[trainval_idx]
-        groups_trainval = groups[trainval_idx]
-        X_test = features[test_idx]
-        y_test = labels[test_idx]
-        
-        # Second split: train vs val
-        val_fraction = val_split / (1 - test_split)
-        gss2 = GroupShuffleSplit(n_splits=1, test_size=val_fraction, random_state=42)
-        train_idx, val_idx = next(gss2.split(X_trainval, y_trainval, groups_trainval))
-        
-        X_train = X_trainval[train_idx]
-        y_train = y_trainval[train_idx]
-        X_val = X_trainval[val_idx]
-        y_val = y_trainval[val_idx]
-        
-        # Add channel dimension for Conv2D: (batch, time, mels, 1)
-        X_train = X_train[..., np.newaxis]
-        X_val = X_val[..., np.newaxis]
-        X_test = X_test[..., np.newaxis]
-        
-        # Save
-        np.save(self.processed_dir / "X_train.npy", X_train)
-        np.save(self.processed_dir / "y_train.npy", y_train)
-        np.save(self.processed_dir / "X_val.npy", X_val)
-        np.save(self.processed_dir / "y_val.npy", y_val)
-        np.save(self.processed_dir / "X_test.npy", X_test)
-        np.save(self.processed_dir / "y_test.npy", y_test)
-        
-        stats = {
-            "train": {"total": len(y_train), "positive": int(y_train.sum()), "shape": X_train.shape},
-            "val": {"total": len(y_val), "positive": int(y_val.sum()), "shape": X_val.shape},
-            "test": {"total": len(y_test), "positive": int(y_test.sum()), "shape": X_test.shape},
+    # ------------------------------------------------------------------
+    # Source collection
+    # ------------------------------------------------------------------
+
+    def collect_sources(self, ctx=None) -> list[Source]:
+        """Every synthetic sample plus every labelled real recording."""
+        sources: list[Source] = []
+
+        for folder, label in (("positive", 1), ("negative", 0)):
+            directory = self.data_dir / folder
+            if not directory.exists():
+                continue
+            files = sorted(directory.glob("*.npy"))
+            augs = self.aug_per_sample if label == 1 else max(1, self.aug_per_sample // 2)
+            for path in files:
+                parts = path.stem.split("_")
+                group = f"tts_{parts[1]}" if len(parts) > 1 else "tts_unknown"
+                sources.append(Source(path, label, group, augs, kind="npy"))
+            if ctx:
+                ctx.log(f"{len(files)} synthetic {folder} samples")
+
+        if self.repo is not None:
+            sources.extend(self._collect_repository_sources(ctx))
+
+        noise_only = self.augmentor.noise_only_samples(self.noise_only_count, self.n_samples)
+        for i, audio in enumerate(noise_only):
+            sources.append(
+                Source(None, 0, "noise_only", 0, kind="synthetic", audio=audio)
+            )
+        if noise_only and ctx:
+            ctx.log(f"{len(noise_only)} noise-only negatives (music is never the wake word)")
+
+        return sources
+
+    def _collect_repository_sources(self, ctx=None) -> list[Source]:
+        """Real recordings, grouped by contributor so no speaker spans splits."""
+        clips = self.repo.training_clips(wake_word=self.config["wake_word"]["phrase"])
+        sources: list[Source] = []
+        counts = {"wake_word": 0, "hard_negative": 0, "background": 0}
+
+        for clip in clips:
+            path = self.repo.resolve_path(clip["audio_path"])
+            if not path.exists():
+                continue
+
+            label = clip["target"]
+            counts[clip["label"]] = counts.get(clip["label"], 0) + 1
+
+            # Real recordings are scarce next to tens of thousands of synthetic
+            # samples, so they are augmented harder to keep their influence.
+            if clip["label"] == "wake_word":
+                augs = self.aug_per_sample + 5
+            elif clip["label"] == "background":
+                augs = max(1, self.aug_per_sample // 3)
+            else:
+                augs = max(2, self.aug_per_sample // 2)
+
+            group = f"live_{clip.get('contributor') or 'me'}"
+            sources.append(Source(path, label, group, augs, kind="wav"))
+
+        if ctx:
+            ctx.log(
+                f"Recorded clips — wake_word: {counts['wake_word']}, "
+                f"hard_negative: {counts['hard_negative']}, "
+                f"background: {counts['background']}"
+            )
+        return sources
+
+    # ------------------------------------------------------------------
+    # Splitting
+    # ------------------------------------------------------------------
+
+    def assign_splits(self, sources: list[Source], seed: int = 42) -> dict[str, list[Source]]:
+        """Split by *group*, so the same voice never appears in two splits.
+
+        Splitting per sample would leak: augmented variants of one recording
+        would land on both sides and the test score would be fiction.
+        """
+        val_frac = float(self.config["training"]["validation_split"])
+        test_frac = float(self.config["training"]["test_split"])
+
+        groups: dict[str, list[Source]] = {}
+        for source in sources:
+            groups.setdefault(source.group, []).append(source)
+
+        rng = np.random.default_rng(seed)
+        names = sorted(groups)
+        rng.shuffle(names)
+
+        splits: dict[str, list[Source]] = {"train": [], "val": [], "test": []}
+        totals = {"train": 0, "val": 0, "test": 0}
+        total_samples = sum(s.count for s in sources)
+        want = {
+            "test": total_samples * test_frac,
+            "val": total_samples * val_frac,
         }
-        
-        logger.info(f"Train: {stats['train']['total']} samples, shape {X_train.shape}")
-        logger.info(f"Val:   {stats['val']['total']} samples, shape {X_val.shape}")
-        logger.info(f"Test:  {stats['test']['total']} samples, shape {X_test.shape}")
-        
+
+        for name in names:
+            members = groups[name]
+            size = sum(s.count for s in members)
+            # Fill test, then val, then everything else trains. Groups that only
+            # exist once (e.g. "live_me") must stay in train or the model never
+            # learns the owner's voice.
+            if name.startswith("live_") or name == "noise_only":
+                target = "train"
+            elif totals["test"] < want["test"]:
+                target = "test"
+            elif totals["val"] < want["val"]:
+                target = "val"
+            else:
+                target = "train"
+            splits[target].extend(members)
+            totals[target] += size
+
+        # Real recordings are the most valuable evaluation data there is, so
+        # hold a slice of them out rather than training on all of it.
+        splits = self._holdout_live(splits, seed)
+        return splits
+
+    def _holdout_live(self, splits: dict[str, list[Source]], seed: int) -> dict:
+        live = [s for s in splits["train"] if s.group.startswith("live_")]
+        if len(live) < 40:
+            return splits
+
+        rng = np.random.default_rng(seed + 1)
+        idx = rng.permutation(len(live))
+        n_test = max(10, int(len(live) * 0.12))
+        n_val = max(10, int(len(live) * 0.12))
+
+        move_test = {id(live[i]) for i in idx[:n_test]}
+        move_val = {id(live[i]) for i in idx[n_test:n_test + n_val]}
+
+        keep = []
+        for source in splits["train"]:
+            if id(source) in move_test:
+                source.augmentations = 0  # evaluate on the real clip only
+                splits["test"].append(source)
+            elif id(source) in move_val:
+                source.augmentations = 0
+                splits["val"].append(source)
+            else:
+                keep.append(source)
+        splits["train"] = keep
+        return splits
+
+    # ------------------------------------------------------------------
+    # Feature extraction
+    # ------------------------------------------------------------------
+
+    def _load_source_audio(self, source: Source) -> Optional[np.ndarray]:
+        try:
+            if source.kind == "synthetic":
+                audio = source.audio
+            elif source.kind == "npy":
+                audio = np.load(source.path)
+            else:
+                audio, sr = sf.read(str(source.path), dtype="float32", always_2d=False)
+                if audio.ndim > 1:
+                    audio = audio.mean(axis=1)
+                if sr != self.sr:
+                    return None
+        except Exception as exc:
+            logger.warning("Could not read %s: %s", source.path, exc)
+            return None
+
+        return pad_or_trim(np.asarray(audio, dtype=np.float32), self.n_samples)
+
+    def build_split(self, name: str, sources: list[Source], ctx=None) -> dict:
+        """Write one split straight into memory-mapped arrays."""
+        total = sum(s.count for s in sources)
+        if total == 0:
+            return {"total": 0, "positive": 0}
+
+        x_path = self.processed_dir / f"X_{name}.npy"
+        y_path = self.processed_dir / f"y_{name}.npy"
+
+        shape = (total, self.n_frames, self.n_mels, 1)
+        features = np.lib.format.open_memmap(
+            x_path, mode="w+", dtype=np.float32, shape=shape
+        )
+        labels = np.zeros(total, dtype=np.int32)
+
+        written = 0
+        for i, source in enumerate(sources):
+            if ctx is not None:
+                ctx.check_cancelled()
+
+            audio = self._load_source_audio(source)
+            if audio is None:
+                continue
+
+            variants = [audio]
+            if source.augmentations:
+                variants.extend(
+                    self.augmentor.generate_augmented_batch(
+                        audio, n=source.augmentations, is_positive=source.label == 1
+                    )
+                )
+
+            for variant in variants:
+                if written >= total:
+                    break
+                features[written] = self.frontend.model_input(variant)
+                labels[written] = source.label
+                written += 1
+
+            if ctx is not None and (i % 25 == 0 or i == len(sources) - 1):
+                ctx.progress(
+                    (i + 1) / len(sources),
+                    f"features:{name}",
+                    f"{name}: {written}/{total} samples",
+                )
+
+        features.flush()
+        del features
+
+        # The estimate is an upper bound (unreadable sources are skipped), so
+        # trim to what was actually written.
+        if written < total:
+            trimmed = np.load(x_path, mmap_mode="r")[:written]
+            np.save(x_path, trimmed)
+            labels = labels[:written]
+
+        np.save(y_path, labels)
+
+        stats = {
+            "total": int(written),
+            "positive": int(labels.sum()),
+            "negative": int(written - labels.sum()),
+            "shape": [written, self.n_frames, self.n_mels, 1],
+        }
+        if ctx:
+            ctx.log(
+                f"{name}: {stats['total']} samples "
+                f"({stats['positive']} positive / {stats['negative']} negative)"
+            )
         return stats
 
-    async def build_full_dataset(self) -> dict:
-        """Run the complete pipeline: synthesize → augment → split."""
-        logger.info("Starting full dataset build pipeline")
-        
-        # Step 1: Synthesize
-        synth_stats = await self.step1_synthesize()
-        
-        # Step 2: Augment & extract features
-        data = self.step2_augment_and_extract()
-        
-        # Step 3: Split & save
-        split_stats = self.step3_split_and_save(data["features"], data["labels"], data["groups"])
-        
-        logger.info(" Dataset build complete!")
-        return {"synthesis": synth_stats, "splits": split_stats}
+    # ------------------------------------------------------------------
+    # Orchestration
+    # ------------------------------------------------------------------
+
+    def build(self, ctx=None, rebuild_noise: bool = True) -> dict:
+        """Full build from whatever sources exist. Safe to re-run."""
+        if ctx:
+            ctx.progress(0.02, "noise", "Preparing the background-noise corpus")
+
+        if rebuild_noise and self.repo is not None:
+            self.noise.rebuild_from_repository(self.repo)
+            self.augmentor.noise._cache.clear()
+
+        noise_stats = self.noise.stats()
+        if ctx:
+            ctx.log(
+                f"Noise corpus: {noise_stats['files']} files, "
+                f"{noise_stats['total_duration_s']}s of real background audio"
+            )
+            if noise_stats["files"] == 0:
+                ctx.log(
+                    "WARNING: no background audio. Record a 'Music & TV' session "
+                    "or the model will stay blind to music."
+                )
+            ctx.progress(0.05, "sources", "Collecting sources")
+
+        sources = self.collect_sources(ctx)
+        if not sources:
+            raise RuntimeError(
+                "No training sources found. Generate synthetic data or record clips first."
+            )
+
+        splits = self.assign_splits(sources)
+        if ctx:
+            ctx.log(
+                f"{len(sources)} sources -> "
+                + ", ".join(f"{k}: {sum(s.count for s in v)}" for k, v in splits.items())
+            )
+
+        stats = {}
+        weights = {"train": 0.70, "val": 0.12, "test": 0.12}
+        base = 0.08
+        for name in ("train", "val", "test"):
+            if ctx:
+                ctx.progress(base, f"features:{name}", f"Extracting {name} features")
+            stats[name] = self.build_split(name, splits[name], ctx)
+            base += weights[name]
+
+        summary = {
+            "splits": stats,
+            "noise": noise_stats,
+            "frontend": self.frontend.spec,
+            "sources": len(sources),
+        }
+        (self.processed_dir / "dataset_info.json").write_text(
+            json.dumps(summary, indent=2), encoding="utf-8"
+        )
+
+        if ctx:
+            train = stats["train"]
+            ratio = train["negative"] / max(train["positive"], 1)
+            ctx.log(f"Train balance: {ratio:.2f} negatives per positive")
+            ctx.progress(1.0, "done", "Dataset ready")
+
+        return summary
+
+    # -- synthesis ---------------------------------------------------------
+
+    async def synthesize(self, ctx=None) -> dict:
+        """Regenerate the TTS corpus (needed when the wake word changes)."""
+        from data_generator.synthesizer import WakeWordSynthesizer
+
+        if ctx:
+            ctx.log(f"Synthesizing speech for '{self.config['wake_word']['phrase']}'")
+        synthesizer = WakeWordSynthesizer(self.config_path)
+        return await synthesizer.generate_all()
+
+    async def build_full_dataset(self, ctx=None) -> dict:
+        """Synthesize, then build. Used by the wake-word change wizard."""
+        synth = await self.synthesize(ctx)
+        return {"synthesis": synth, "dataset": self.build(ctx)}

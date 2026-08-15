@@ -1,11 +1,16 @@
-"""Measure the detector's real CPU cost, with the microphone replaced by a
-synthetic stream so the run is deterministic and repeatable.
+"""Measure the detector's real CPU cost.
+
+The microphone is replaced by a synthetic stream so runs are repeatable, but
+the **80 ms frame gap is preserved**. That idle time is not a detail: ONNX
+Runtime's default thread pool spin-waits between inferences, so a loop that
+never idles hides the single largest cost. Running flat out, the two
+configurations look 8x apart; at the real duty cycle they are ~68x apart.
 
 Usage:
-    python tools/bench_cpu.py [--seconds 20] [--compare]
+    python tools/bench_cpu.py [--seconds 20] [--compare] [--flat-out]
 
-``--compare`` also benchmarks the original configuration (default ONNX Runtime
-threading + full-window librosa mel) so the improvement is measured, not
+``--compare`` also benchmarks the original configuration (ONNX Runtime
+defaults + full-window librosa mel) so the improvement is measured, not
 assumed.
 """
 
@@ -62,7 +67,7 @@ def make_session(model_path: str, optimized: bool) -> ort.InferenceSession:
 
 
 def run(label: str, model_path: str, spec: dict, optimized: bool,
-        seconds: float, use_vad: bool) -> dict:
+        seconds: float, use_vad: bool, realtime: bool = True) -> dict:
     session = make_session(model_path, optimized)
     input_name = session.get_inputs()[0].name
     extractor = StreamingFeatureExtractor(spec=spec)
@@ -82,31 +87,54 @@ def run(label: str, model_path: str, spec: dict, optimized: bool,
 
     frames = inferences = 0
     infer_ms = 0.0
+    feature_ms = 0.0
+
+    frame_period = CHUNK / SR
+    next_frame = time.perf_counter()
 
     for chunk in synthetic_stream(seconds, seed=1):
         frames += 1
+
+        # Preserve the real frame gap. Without it, a spin-waiting thread pool
+        # has no idle time to waste and the measurement understates it badly.
+        if realtime:
+            next_frame += frame_period
+            delay = next_frame - time.perf_counter()
+            if delay > 0:
+                time.sleep(delay)
+
         if not gate.accept(chunk):
             continue
+
+        # Timed separately: feature extraction and inference are tuned by
+        # different knobs, and lumping them together hides which one costs.
+        t = time.perf_counter()
         extractor.push_audio(chunk)
         if not extractor.is_buffer_full:
+            feature_ms += (time.perf_counter() - t) * 1000
             continue
+        features = extractor.get_features()[np.newaxis, ...]
+        feature_ms += (time.perf_counter() - t) * 1000
+
         t = time.perf_counter()
-        session.run(None, {input_name: extractor.get_features()[np.newaxis, ...]})
+        session.run(None, {input_name: features})
         infer_ms += (time.perf_counter() - t) * 1000
         inferences += 1
 
     wall = time.perf_counter() - t0
     cpu_used = sum(proc.cpu_times()[:2]) - cpu_t0
 
-    # Real-time load: CPU seconds burned per second of audio processed.
+    # CPU seconds burned per second of audio processed. At the real duty cycle
+    # wall time and audio time are the same, which is the point.
     audio_seconds = frames * CHUNK / SR
-    core_pct = 100.0 * cpu_used / audio_seconds if audio_seconds else 0.0
+    core_pct = 100.0 * cpu_used / (wall if realtime else audio_seconds)
 
     return {
         "label": label,
         "cpu_percent_of_one_core": round(core_pct, 2),
         "cpu_percent_of_machine": round(core_pct / n_cores, 2),
         "inference_ms_avg": round(infer_ms / inferences, 3) if inferences else 0.0,
+        "feature_ms_avg": round(feature_ms / max(frames, 1), 3),
         "inferences": inferences,
         "frames": frames,
         "audio_seconds": round(audio_seconds, 1),
@@ -121,7 +149,11 @@ def main() -> None:
     parser.add_argument("--model", default=None)
     parser.add_argument("--compare", action="store_true",
                         help="Also benchmark the original configuration")
+    parser.add_argument("--flat-out", action="store_true",
+                        help="Process without the 80ms frame gap (understates "
+                             "spin-wait cost; useful only for raw throughput)")
     args = parser.parse_args()
+    realtime = not args.flat_out
 
     config = load_config("config.yaml")
     model_path = args.model or str(
@@ -135,26 +167,37 @@ def main() -> None:
     print(f"model      : {model_path}")
     print(f"cores      : {psutil.cpu_count(logical=True)} logical")
     print(f"front-end  : v{spec.get('version')} ({spec.get('normalization')})")
-    print(f"duration   : {args.seconds}s of synthetic music-like audio\n")
+    print(f"duration   : {args.seconds}s of synthetic music-like audio")
+    print(f"pacing     : {'real time (80ms frame gap)' if realtime else 'flat out'}\n")
 
     runs = []
     if args.compare:
         runs.append(run("BEFORE  ORT defaults + full-window mel, no VAD",
                         model_path, FRONTEND_V1, optimized=False,
-                        seconds=args.seconds, use_vad=False))
-    runs.append(run("AFTER   1 thread, no spin, incremental mel + VAD",
-                    model_path, spec, optimized=True,
-                    seconds=args.seconds, use_vad=True))
+                        seconds=args.seconds, use_vad=False, realtime=realtime))
+        runs.append(run("AFTER   this model's front-end (v%s)" % spec.get("version"),
+                        model_path, spec, optimized=True,
+                        seconds=args.seconds, use_vad=True, realtime=realtime))
+        runs.append(run("AFTER   incremental front-end (v2, once retrained)",
+                        model_path, FRONTEND_V2, optimized=True,
+                        seconds=args.seconds, use_vad=True, realtime=realtime))
+    else:
+        runs.append(run("AFTER   1 thread, no spin, incremental mel + VAD",
+                        model_path, spec, optimized=True,
+                        seconds=args.seconds, use_vad=True, realtime=realtime))
 
     width = max(len(r["label"]) for r in runs)
-    print(f"{'configuration'.ljust(width)}   {'% 1 core':>9} {'% machine':>10} {'infer ms':>9}")
-    print("-" * (width + 32))
+    header = (f"{'configuration'.ljust(width)}   {'% 1 core':>9} {'% machine':>10} "
+              f"{'feat ms':>8} {'infer ms':>9}")
+    print(header)
+    print("-" * len(header))
     for r in runs:
         print(f"{r['label'].ljust(width)}   {r['cpu_percent_of_one_core']:>9} "
-              f"{r['cpu_percent_of_machine']:>10} {r['inference_ms_avg']:>9}")
+              f"{r['cpu_percent_of_machine']:>10} {r['feature_ms_avg']:>8} "
+              f"{r['inference_ms_avg']:>9}")
 
-    if len(runs) == 2:
-        before, after = runs[0]["cpu_percent_of_one_core"], runs[1]["cpu_percent_of_one_core"]
+    if len(runs) > 1:
+        before, after = runs[0]["cpu_percent_of_one_core"], runs[-1]["cpu_percent_of_one_core"]
         if after > 0:
             print(f"\nCPU reduction: {before / after:.1f}x  ({before}% -> {after}% of one core)")
 

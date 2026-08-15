@@ -1,0 +1,15 @@
+[
+  {
+    "id": "20260815-115831",
+    "name": "baseline",
+    "created_at": 1786775311.0761187,
+    "created_str": "2026-08-15 11:58",
+    "wake_word": "pepper",
+    "path": "models\\registry\\20260815-115831\\model.onnx",
+    "size_kb": 3071.7,
+    "metrics": {},
+    "dataset": {},
+    "notes": "Imported from models/ before the registry existed",
+    "active": false
+  }
+]

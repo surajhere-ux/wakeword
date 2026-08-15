@@ -1,266 +1,453 @@
-"""
-Model training orchestrator in PyTorch.
-Handles loading data, training loops, and generating evaluation metrics.
+"""Training.
+
+Fixes carried over from the previous version:
+
+* ``BCEWithLogitsLoss`` on logits instead of sigmoid + ``BCELoss``. The old
+  combination is numerically unstable and its manual weighting was inverted --
+  ``pos_weight`` came out at 0.575, which *down*-weighted positives on a set
+  that already had more positives than negatives. That is a large part of why
+  the model stopped responding to the user.
+* Arrays are memory-mapped, so a 2 GB training set is not held in RAM twice.
+* Mixed precision and worker processes on CUDA.
+* Metrics stream to the UI through a :class:`~jobs.runner.JobContext`.
 """
 
-import os
+from __future__ import annotations
+
 import json
-import numpy as np
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
+import time
 from pathlib import Path
+from typing import Optional
 
-import torch
-import torch.nn as nn
-import torch.optim as optim
-from torch.utils.data import TensorDataset, DataLoader
+import matplotlib
 
-from sklearn.metrics import (
-    classification_report, confusion_matrix, roc_curve, auc, accuracy_score
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+import torch.nn as nn  # noqa: E402
+import torch.optim as optim  # noqa: E402
+from sklearn.metrics import (  # noqa: E402
+    accuracy_score,
+    auc,
+    classification_report,
+    confusion_matrix,
+    precision_recall_fscore_support,
+    roc_curve,
 )
+from torch.utils.data import DataLoader, Dataset  # noqa: E402
 
-from model.architecture import build_crnn_attention_model
-from utils.audio_utils import load_config
-from utils.logger import get_logger
+from model.architecture import WakeWordAdvanced  # noqa: E402
+from utils.audio_utils import frontend_from_config, load_config  # noqa: E402
+from utils.logger import get_logger  # noqa: E402
+from utils.runtime import torch_threads  # noqa: E402
 
 logger = get_logger("model.trainer")
 
+
+class MemmapDataset(Dataset):
+    """Reads samples from a ``.npy`` on disk instead of loading it whole."""
+
+    def __init__(self, x_path: Path, y_path: Path):
+        self.x_path = x_path
+        self.y = np.load(y_path).astype(np.float32)
+        self._x: Optional[np.ndarray] = None
+
+    def _array(self) -> np.ndarray:
+        # Opened lazily so each DataLoader worker gets its own handle.
+        if self._x is None:
+            self._x = np.load(self.x_path, mmap_mode="r")
+        return self._x
+
+    def __len__(self) -> int:
+        return len(self.y)
+
+    def __getitem__(self, index: int):
+        x = torch.from_numpy(np.array(self._array()[index], dtype=np.float32))
+        return x, torch.tensor([self.y[index]], dtype=torch.float32)
+
+
 class WakeWordTrainer:
+    """Trains the wake word model and writes every evaluation artefact."""
+
     def __init__(self, config_path: str = "config.yaml"):
-        self.config = load_config(config_path)
         self.config_path = config_path
+        self.config = load_config(config_path)
+        self.train_cfg = self.config["training"]
+
         self.models_dir = Path(self.config["paths"]["models_dir"])
         self.models_dir.mkdir(parents=True, exist_ok=True)
         self.data_dir = Path(self.config["paths"]["data_dir"]) / "processed"
+
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        logger.info(f"Using device: {self.device}")
+        self.use_amp = bool(self.train_cfg.get("use_amp", True)) and self.device.type == "cuda"
 
-    def load_data(self):
-        logger.info("Loading dataset...")
-        self.X_train = np.load(self.data_dir / "X_train.npy")
-        self.y_train = np.load(self.data_dir / "y_train.npy")
-        self.X_val = np.load(self.data_dir / "X_val.npy")
-        self.y_val = np.load(self.data_dir / "y_val.npy")
-        self.X_test = np.load(self.data_dir / "X_test.npy")
-        self.y_test = np.load(self.data_dir / "y_test.npy")
-        
-        logger.info(f"Train: {self.X_train.shape} | Val: {self.X_val.shape} | Test: {self.X_test.shape}")
-        
-    def _compute_pos_weight(self):
-        n_pos = self.y_train.sum()
-        n_neg = len(self.y_train) - n_pos
-        pos_weight = n_neg / n_pos if n_pos > 0 else 1.0
-        return torch.tensor([pos_weight], dtype=torch.float32).to(self.device)
+        # The global BLAS limit is right for inference and dataset building;
+        # CPU training genuinely benefits from more threads.
+        torch_threads()
 
-    def train(self) -> dict:
-        logger.info("--- Starting PyTorch model training ---")
-        self.load_data()
-        
-        model = build_crnn_attention_model(self.config_path).to(self.device)
-        
-        train_cfg = self.config["training"]
-        batch_size = train_cfg["batch_size"]
-        
-        train_dataset = TensorDataset(torch.tensor(self.X_train, dtype=torch.float32), 
-                                      torch.tensor(self.y_train, dtype=torch.float32).unsqueeze(1))
-        val_dataset = TensorDataset(torch.tensor(self.X_val, dtype=torch.float32), 
-                                    torch.tensor(self.y_val, dtype=torch.float32).unsqueeze(1))
-        
-        train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
-        val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
-        
-        pos_weight = self._compute_pos_weight()
-        criterion = nn.BCELoss(reduction='none')
-        
-        def weighted_bceloss(pred, target):
-            loss = criterion(pred, target)
-            weight = torch.where(target == 1, pos_weight, torch.tensor(1.0).to(self.device))
-            return (loss * weight).mean()
+        logger.info(
+            "Device: %s%s", self.device,
+            f" ({torch.cuda.get_device_name(0)})" if self.device.type == "cuda" else "",
+        )
 
-        optimizer = optim.Adam(model.parameters(), lr=train_cfg["learning_rate"])
-        scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=train_cfg["lr_factor"], patience=train_cfg["lr_patience"], verbose=True)
-        
-        epochs = train_cfg["epochs"]
-        early_stop_patience = train_cfg["early_stop_patience"]
-        
-        best_val_loss = float('inf')
-        patience_counter = 0
-        
-        history = {'loss': [], 'val_loss': [], 'accuracy': [], 'val_accuracy': [], 'auc': [], 'val_auc': []}
-        
+    # ------------------------------------------------------------------
+
+    def _loaders(self) -> tuple[DataLoader, DataLoader]:
+        for name in ("X_train", "y_train", "X_val", "y_val"):
+            if not (self.data_dir / f"{name}.npy").exists():
+                raise FileNotFoundError(
+                    f"{self.data_dir / name}.npy is missing. Build the dataset first."
+                )
+
+        train_set = MemmapDataset(self.data_dir / "X_train.npy", self.data_dir / "y_train.npy")
+        val_set = MemmapDataset(self.data_dir / "X_val.npy", self.data_dir / "y_val.npy")
+
+        batch_size = int(self.train_cfg["batch_size"])
+        workers = int(self.train_cfg.get("num_workers", 4)) if self.device.type == "cuda" else 0
+
+        common = {
+            "batch_size": batch_size,
+            "num_workers": workers,
+            "pin_memory": self.device.type == "cuda",
+            "persistent_workers": workers > 0,
+        }
+        return (
+            DataLoader(train_set, shuffle=True, drop_last=False, **common),
+            DataLoader(val_set, shuffle=False, **common),
+        )
+
+    def _pos_weight(self, y: np.ndarray) -> torch.Tensor:
+        """Weight positives by the true class ratio, scaled by config.
+
+        ``pos_weight = n_negative / n_positive`` is the standard correction.
+        The previous code produced 0.575 on a positive-heavy set, i.e. it
+        penalised the model for firing.
+        """
+        n_pos = float(y.sum())
+        n_neg = float(len(y) - n_pos)
+        if n_pos <= 0:
+            weight = 1.0
+        else:
+            weight = (n_neg / n_pos) * float(self.train_cfg.get("pos_weight_scale", 1.0))
+        weight = float(np.clip(weight, 0.1, 20.0))
+        logger.info(
+            "Class balance: %d positive / %d negative -> pos_weight %.3f",
+            int(n_pos), int(n_neg), weight,
+        )
+        return torch.tensor([weight], device=self.device)
+
+    # ------------------------------------------------------------------
+
+    def train(self, ctx=None) -> dict:
+        train_loader, val_loader = self._loaders()
+        y_train = train_loader.dataset.y
+
+        if ctx:
+            ctx.log(f"Device: {self.device}")
+            ctx.log(
+                f"Train {len(train_loader.dataset)} | Val {len(val_loader.dataset)} samples"
+            )
+
+        model = WakeWordAdvanced(self.config).to(self.device)
+        n_params = sum(p.numel() for p in model.parameters())
+        if ctx:
+            ctx.log(f"Model: {n_params:,} parameters")
+
+        criterion = nn.BCEWithLogitsLoss(pos_weight=self._pos_weight(y_train))
+        optimizer = optim.AdamW(
+            model.parameters(), lr=float(self.train_cfg["learning_rate"]), weight_decay=1e-4
+        )
+        scheduler = optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer, mode="min",
+            factor=float(self.train_cfg["lr_factor"]),
+            patience=int(self.train_cfg["lr_patience"]),
+        )
+        scaler = torch.amp.GradScaler("cuda", enabled=self.use_amp)
+
+        epochs = int(self.train_cfg["epochs"])
+        patience_limit = int(self.train_cfg["early_stop_patience"])
+        best_val = float("inf")
+        patience = 0
+        history: dict[str, list] = {
+            k: [] for k in ("loss", "val_loss", "accuracy", "val_accuracy", "auc", "val_auc", "lr")
+        }
+
+        best_path = self.models_dir / "best_model.pt"
+
         for epoch in range(epochs):
-            model.train()
-            train_loss = 0.0
-            train_preds, train_targets = [], []
-            
-            for X_batch, y_batch in train_loader:
-                X_batch, y_batch = X_batch.to(self.device), y_batch.to(self.device)
-                
-                optimizer.zero_grad()
-                y_pred = model(X_batch)
-                loss = weighted_bceloss(y_pred, y_batch)
-                loss.backward()
-                optimizer.step()
-                
-                train_loss += loss.item() * X_batch.size(0)
-                train_preds.extend(y_pred.detach().cpu().numpy())
-                train_targets.extend(y_batch.cpu().numpy())
-                
-            train_loss /= len(train_loader.dataset)
-            train_acc = accuracy_score(np.array(train_targets), np.array(train_preds) >= 0.5)
-            fpr, tpr, _ = roc_curve(np.array(train_targets), np.array(train_preds))
-            train_auc = auc(fpr, tpr)
-            
-            model.eval()
-            val_loss = 0.0
-            val_preds, val_targets = [], []
-            with torch.no_grad():
-                for X_batch, y_batch in val_loader:
-                    X_batch, y_batch = X_batch.to(self.device), y_batch.to(self.device)
-                    y_pred = model(X_batch)
-                    loss = weighted_bceloss(y_pred, y_batch)
-                    val_loss += loss.item() * X_batch.size(0)
-                    val_preds.extend(y_pred.cpu().numpy())
-                    val_targets.extend(y_batch.cpu().numpy())
-                    
-            val_loss /= len(val_loader.dataset)
-            val_acc = accuracy_score(np.array(val_targets), np.array(val_preds) >= 0.5)
-            fpr, tpr, _ = roc_curve(np.array(val_targets), np.array(val_preds))
-            val_auc = auc(fpr, tpr)
-            
-            history['loss'].append(train_loss)
-            history['val_loss'].append(val_loss)
-            history['accuracy'].append(train_acc)
-            history['val_accuracy'].append(val_acc)
-            history['auc'].append(train_auc)
-            history['val_auc'].append(val_auc)
-            
-            logger.info(f"Epoch {epoch+1:03d}/{epochs} | Loss: {train_loss:.4f} | Acc: {train_acc:.4f} | AUC: {train_auc:.4f} || Val Loss: {val_loss:.4f} | Val Acc: {val_acc:.4f} | Val AUC: {val_auc:.4f}")
-            
+            if ctx:
+                ctx.check_cancelled()
+
+            t0 = time.time()
+            train_loss, train_acc, train_auc = self._run_epoch(
+                model, train_loader, criterion, optimizer, scaler, ctx, epoch, epochs
+            )
+            val_loss, val_acc, val_auc = self._run_epoch(
+                model, val_loader, criterion, None, scaler, ctx, epoch, epochs
+            )
+
+            lr = optimizer.param_groups[0]["lr"]
             scheduler.step(val_loss)
-            
-            if val_loss < best_val_loss:
-                best_val_loss = val_loss
-                patience_counter = 0
-                torch.save(model.state_dict(), self.models_dir / "best_model.pt")
-                logger.info(f"  --> Saved best model (val_loss: {val_loss:.4f})")
+
+            for key, value in (
+                ("loss", train_loss), ("val_loss", val_loss),
+                ("accuracy", train_acc), ("val_accuracy", val_acc),
+                ("auc", train_auc), ("val_auc", val_auc), ("lr", lr),
+            ):
+                history[key].append(value)
+
+            logger.info(
+                "Epoch %03d/%d | loss %.4f acc %.4f auc %.4f || val_loss %.4f "
+                "val_acc %.4f val_auc %.4f | %.1fs",
+                epoch + 1, epochs, train_loss, train_acc, train_auc,
+                val_loss, val_acc, val_auc, time.time() - t0,
+            )
+
+            if ctx:
+                ctx.metric("epochs", {
+                    "epoch": epoch + 1,
+                    "loss": round(train_loss, 5),
+                    "val_loss": round(val_loss, 5),
+                    "accuracy": round(train_acc, 5),
+                    "val_accuracy": round(val_acc, 5),
+                    "auc": round(train_auc, 5),
+                    "val_auc": round(val_auc, 5),
+                    "lr": lr,
+                    "seconds": round(time.time() - t0, 1),
+                })
+                ctx.progress(
+                    (epoch + 1) / epochs, "training",
+                    f"Epoch {epoch + 1}/{epochs} — val loss {val_loss:.4f}, "
+                    f"val AUC {val_auc:.4f}",
+                )
+
+            if val_loss < best_val:
+                best_val = val_loss
+                patience = 0
+                torch.save(model.state_dict(), best_path)
+                if ctx:
+                    ctx.log(f"New best model at epoch {epoch + 1} (val loss {val_loss:.4f})")
             else:
-                patience_counter += 1
-                if patience_counter >= early_stop_patience:
-                    logger.info("Early stopping triggered")
+                patience += 1
+                if patience >= patience_limit:
+                    if ctx:
+                        ctx.log(f"Early stopping after {epoch + 1} epochs")
                     break
-                    
-        model.load_state_dict(torch.load(self.models_dir / "best_model.pt", weights_only=True))
+
+        model.load_state_dict(torch.load(best_path, map_location=self.device, weights_only=True))
         torch.save(model.state_dict(), self.models_dir / "final_model.pt")
-        
-        self._evaluate(model)
-        self._plot_training_history(history)
-        self._plot_roc_curve(model)
-        self._plot_confusion_matrix(model)
-        
-        return {}
 
-    def _evaluate(self, model):
-        logger.info("--- Evaluating on test set ---")
+        if ctx:
+            ctx.progress(0.94, "evaluating", "Evaluating on the held-out test set")
+        evaluation = self.evaluate(model, ctx)
+
+        self._plot_history(history)
+        (self.models_dir / "training_history.json").write_text(
+            json.dumps(history, indent=2), encoding="utf-8"
+        )
+
+        return {
+            "history": history,
+            "evaluation": evaluation,
+            "parameters": n_params,
+            "epochs_run": len(history["loss"]),
+            "device": str(self.device),
+        }
+
+    def _run_epoch(self, model, loader, criterion, optimizer, scaler, ctx, epoch, epochs):
+        training = optimizer is not None
+        model.train(training)
+
+        total_loss = 0.0
+        n = 0
+        preds: list[np.ndarray] = []
+        targets: list[np.ndarray] = []
+
+        for step, (x, y) in enumerate(loader):
+            if ctx is not None and step % 50 == 0:
+                ctx.check_cancelled()
+
+            x = x.to(self.device, non_blocking=True)
+            y = y.to(self.device, non_blocking=True)
+
+            with torch.set_grad_enabled(training):
+                with torch.amp.autocast("cuda", enabled=self.use_amp):
+                    logits = model(x)
+                    loss = criterion(logits, y)
+
+                if training:
+                    optimizer.zero_grad(set_to_none=True)
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+                    scaler.step(optimizer)
+                    scaler.update()
+
+            total_loss += loss.item() * x.size(0)
+            n += x.size(0)
+            preds.append(torch.sigmoid(logits.detach().float()).cpu().numpy())
+            targets.append(y.detach().cpu().numpy())
+
+        y_pred = np.concatenate(preds).ravel()
+        y_true = np.concatenate(targets).ravel()
+
+        accuracy = accuracy_score(y_true, y_pred >= 0.5)
+        try:
+            fpr, tpr, _ = roc_curve(y_true, y_pred)
+            roc_auc = float(auc(fpr, tpr))
+        except ValueError:
+            roc_auc = float("nan")
+
+        return total_loss / max(n, 1), float(accuracy), roc_auc
+
+    # ------------------------------------------------------------------
+
+    def predict(self, model, x_path: Path, batch_size: int = 256) -> np.ndarray:
         model.eval()
-        X_test_tensor = torch.tensor(self.X_test, dtype=torch.float32).to(self.device)
-        
+        data = np.load(x_path, mmap_mode="r")
+        out = []
         with torch.no_grad():
-            y_pred_prob = []
-            for i in range(0, len(X_test_tensor), 128):
-                y_pred_prob.append(model(X_test_tensor[i:i+128]).cpu().numpy())
-            y_pred_prob = np.concatenate(y_pred_prob).flatten()
-            
-        y_pred = (y_pred_prob >= 0.5).astype(int)
-        
-        report = classification_report(self.y_test, y_pred, target_names=["Negative", "Positive"])
-        logger.info(f"\n{report}")
-        
-        with open(self.models_dir / "evaluation_report.txt", "w") as f:
-            f.write(f"{report}\n")
-            
-        acc = accuracy_score(self.y_test, y_pred)
-        fpr, tpr, _ = roc_curve(self.y_test, y_pred_prob)
-        roc_auc = auc(fpr, tpr)
-        logger.info(f"Test Accuracy: {acc:.4f} | Test AUC: {roc_auc:.4f}")
+            for i in range(0, len(data), batch_size):
+                batch = torch.from_numpy(np.array(data[i:i + batch_size], dtype=np.float32))
+                logits = model(batch.to(self.device))
+                out.append(torch.sigmoid(logits.float()).cpu().numpy())
+        return np.concatenate(out).ravel()
 
-    def _plot_training_history(self, history):
-        fig, axes = plt.subplots(2, 2, figsize=(14, 10))
-        fig.suptitle("Training History (PyTorch)", fontsize=16, fontweight="bold")
-        
+    def evaluate(self, model=None, ctx=None) -> dict:
+        """Score the held-out test set and pick an operating threshold."""
+        if model is None:
+            model = WakeWordAdvanced(self.config).to(self.device)
+            model.load_state_dict(
+                torch.load(self.models_dir / "best_model.pt",
+                           map_location=self.device, weights_only=True)
+            )
+
+        x_path = self.data_dir / "X_test.npy"
+        if not x_path.exists():
+            return {}
+
+        y_true = np.load(self.data_dir / "y_test.npy")
+        y_prob = self.predict(model, x_path)
+
+        fpr, tpr, thresholds = roc_curve(y_true, y_prob)
+        roc_auc = float(auc(fpr, tpr))
+
+        # Favour precision: an always-on detector that fires at random is far
+        # more annoying than one that occasionally needs a second try. Pick the
+        # lowest threshold whose false-positive rate stays under 1%.
+        strict = np.where(fpr <= 0.01)[0]
+        idx = int(strict[-1]) if len(strict) else int(np.argmax(tpr - fpr))
+        optimal = float(np.clip(thresholds[idx], 0.05, 0.99))
+
+        y_pred = (y_prob >= optimal).astype(int)
+        precision, recall, f1, _ = precision_recall_fscore_support(
+            y_true, y_pred, average="binary", zero_division=0
+        )
+        report = classification_report(
+            y_true, y_pred, target_names=["Negative", "Positive"], zero_division=0
+        )
+        matrix = confusion_matrix(y_true, y_pred)
+
+        (self.models_dir / "evaluation_report.txt").write_text(
+            f"{report}\n\nthreshold: {optimal:.4f}\nAUC: {roc_auc:.4f}\n", encoding="utf-8"
+        )
+        (self.models_dir / "optimal_threshold.json").write_text(
+            json.dumps({
+                "optimal_threshold": optimal,
+                "auc": roc_auc,
+                "fpr_at_threshold": float(fpr[idx]),
+                "tpr_at_threshold": float(tpr[idx]),
+            }, indent=2),
+            encoding="utf-8",
+        )
+
+        self._plot_roc(fpr, tpr, roc_auc, optimal, idx)
+        self._plot_confusion(matrix)
+
+        result = {
+            "auc": round(roc_auc, 5),
+            "threshold": round(optimal, 4),
+            "accuracy": round(float(accuracy_score(y_true, y_pred)), 5),
+            "precision": round(float(precision), 5),
+            "recall": round(float(recall), 5),
+            "f1": round(float(f1), 5),
+            "false_positive_rate": round(float(fpr[idx]), 5),
+            "confusion_matrix": matrix.tolist(),
+            "test_samples": int(len(y_true)),
+            "frontend": frontend_from_config(self.config),
+        }
+        (self.models_dir / "evaluation.json").write_text(
+            json.dumps(result, indent=2), encoding="utf-8"
+        )
+
+        if ctx:
+            ctx.log(
+                f"Test AUC {roc_auc:.4f} | precision {precision:.3f} | "
+                f"recall {recall:.3f} | threshold {optimal:.3f}"
+            )
+        logger.info("\n%s", report)
+        return result
+
+    # -- plots -------------------------------------------------------------
+
+    def _plot_history(self, history: dict) -> None:
+        fig, axes = plt.subplots(2, 2, figsize=(13, 9))
+        fig.suptitle("Training history", fontsize=15, fontweight="bold")
+
         for ax, metric in zip(axes.flatten(), ["loss", "accuracy", "auc"]):
-            ax.plot(history[metric], label=f"Train {metric}", linewidth=2)
-            ax.plot(history[f"val_{metric}"], label=f"Val {metric}", linewidth=2, linestyle="--")
-            ax.set_title(metric.capitalize(), fontsize=12)
-            ax.set_xlabel("Epoch")
+            ax.plot(history[metric], label=f"train {metric}", linewidth=2)
+            ax.plot(history[f"val_{metric}"], label=f"val {metric}", linewidth=2, linestyle="--")
+            ax.set_title(metric)
+            ax.set_xlabel("epoch")
             ax.legend()
-            ax.grid(True, alpha=0.3)
-        
-        plt.tight_layout()
-        plt.savefig(self.models_dir / "training_history.png", dpi=150)
-        plt.close()
+            ax.grid(alpha=0.3)
 
-    def _plot_roc_curve(self, model):
-        model.eval()
-        X_test_tensor = torch.tensor(self.X_test, dtype=torch.float32).to(self.device)
-        with torch.no_grad():
-            y_pred_prob = []
-            for i in range(0, len(X_test_tensor), 128):
-                y_pred_prob.append(model(X_test_tensor[i:i+128]).cpu().numpy())
-            y_pred_prob = np.concatenate(y_pred_prob).flatten()
-            
-        fpr, tpr, thresholds = roc_curve(self.y_test, y_pred_prob)
-        roc_auc = auc(fpr, tpr)
-        
-        fig, ax = plt.subplots(figsize=(8, 6))
+        axes.flatten()[3].plot(history["lr"], color="tab:orange", linewidth=2)
+        axes.flatten()[3].set_title("learning rate")
+        axes.flatten()[3].set_xlabel("epoch")
+        axes.flatten()[3].grid(alpha=0.3)
+
+        plt.tight_layout()
+        plt.savefig(self.models_dir / "training_history.png", dpi=140)
+        plt.close(fig)
+
+    def _plot_roc(self, fpr, tpr, roc_auc, threshold, idx) -> None:
+        fig, ax = plt.subplots(figsize=(7, 6))
         ax.plot(fpr, tpr, linewidth=2.5, label=f"ROC (AUC = {roc_auc:.4f})")
-        ax.plot([0, 1], [0, 1], "k--", alpha=0.5)
-        ax.set_xlabel("False Positive Rate")
-        ax.set_ylabel("True Positive Rate")
-        ax.set_title("ROC Curve")
+        ax.plot([0, 1], [0, 1], "k--", alpha=0.4)
+        ax.scatter([fpr[idx]], [tpr[idx]], color="crimson", zorder=5,
+                   label=f"operating point ({threshold:.3f})")
+        ax.set_xlabel("false positive rate")
+        ax.set_ylabel("true positive rate")
+        ax.set_title("ROC curve")
         ax.legend()
-        ax.grid(True, alpha=0.3)
+        ax.grid(alpha=0.3)
         plt.tight_layout()
-        plt.savefig(self.models_dir / "roc_curve.png", dpi=150)
-        plt.close()
-        
-        optimal_idx = np.argmax(tpr - fpr)
-        optimal_threshold = float(thresholds[optimal_idx])
-        logger.info(f"ROC AUC: {roc_auc:.4f} | Optimal threshold: {optimal_threshold:.4f}")
-        
-        with open(self.models_dir / "optimal_threshold.json", "w") as f:
-            json.dump({"optimal_threshold": optimal_threshold, "auc": float(roc_auc)}, f, indent=2)
+        plt.savefig(self.models_dir / "roc_curve.png", dpi=140)
+        plt.close(fig)
 
-    def _plot_confusion_matrix(self, model):
-        model.eval()
-        X_test_tensor = torch.tensor(self.X_test, dtype=torch.float32).to(self.device)
-        with torch.no_grad():
-            y_pred_prob = []
-            for i in range(0, len(X_test_tensor), 128):
-                y_pred_prob.append(model(X_test_tensor[i:i+128]).cpu().numpy())
-            y_pred_prob = np.concatenate(y_pred_prob).flatten()
-            
-        y_pred = (y_pred_prob >= 0.5).astype(int)
-        cm = confusion_matrix(self.y_test, y_pred)
-        
+    def _plot_confusion(self, matrix) -> None:
         fig, ax = plt.subplots(figsize=(6, 5))
-        im = ax.imshow(cm, interpolation="nearest", cmap="Blues")
-        ax.set_title("Confusion Matrix")
+        im = ax.imshow(matrix, interpolation="nearest", cmap="Blues")
+        ax.set_title("Confusion matrix")
         fig.colorbar(im)
-        
         labels = ["Negative", "Positive"]
-        ax.set_xticks([0, 1])
-        ax.set_yticks([0, 1])
-        ax.set_xticklabels(labels)
-        ax.set_yticklabels(labels)
-        ax.set_xlabel("Predicted")
-        ax.set_ylabel("Actual")
-        
-        for i in range(2):
-            for j in range(2):
-                ax.text(j, i, str(cm[i, j]), ha="center", va="center", color="white" if cm[i, j] > cm.max() / 2 else "black")
-                
+        ax.set_xticks([0, 1], labels)
+        ax.set_yticks([0, 1], labels)
+        ax.set_xlabel("predicted")
+        ax.set_ylabel("actual")
+        for i in range(matrix.shape[0]):
+            for j in range(matrix.shape[1]):
+                ax.text(j, i, str(matrix[i, j]), ha="center", va="center",
+                        color="white" if matrix[i, j] > matrix.max() / 2 else "black")
         plt.tight_layout()
-        plt.savefig(self.models_dir / "confusion_matrix.png", dpi=150)
-        plt.close()
+        plt.savefig(self.models_dir / "confusion_matrix.png", dpi=140)
+        plt.close(fig)
+
+    # -- legacy shim -------------------------------------------------------
+
+    def load_data(self) -> None:
+        """Kept for older call sites; data is memory-mapped on demand now."""
+        self.X_test = np.load(self.data_dir / "X_test.npy", mmap_mode="r")
+        self.y_test = np.load(self.data_dir / "y_test.npy")

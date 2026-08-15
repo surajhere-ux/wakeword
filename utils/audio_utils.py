@@ -28,6 +28,7 @@ from typing import Optional
 import librosa
 import numpy as np
 import yaml
+from scipy import fft as scipy_fft
 
 # ---------------------------------------------------------------------------
 # Config
@@ -218,11 +219,15 @@ class Frontend:
             shape=(self.n_fft, n),
             strides=(audio.strides[0], self.hop_length * audio.strides[0]),
         )
-        spec = np.fft.rfft(frames * self._window[:, None], axis=0)
-        mag = np.abs(spec).astype(np.float32)
+        # scipy's pocketfft keeps float32 in float32 and is several times
+        # faster than numpy's here; both the offline and streaming paths use
+        # this same call, so they stay bit-identical.
+        windowed = np.ascontiguousarray(frames * self._window[:, None])
+        spec = scipy_fft.rfft(windowed, axis=0)
+        mag = np.abs(spec)
         if self.power != 1.0:
             mag = mag ** self.power
-        return self._mel_fb @ mag
+        return (self._mel_fb @ mag).astype(np.float32)
 
     # -- normalization -----------------------------------------------------
 
