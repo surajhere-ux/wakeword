@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Pepper — Wake Word Detector</title>
+    <meta name="description" content="Real-time wake word detection monitoring dashboard">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/static/style.css">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.7.5/socket.io.min.js"></script>
+</head>
+<body>
+    <div class="app-container">
+        <!-- Header -->
+        <header class="header" id="header">
+            <div class="header-left">
+                <div class="logo-pulse" id="logoPulse">
+                    <div class="logo-ring"></div>
+                    <div class="logo-core">🌶️</div>
+                </div>
+                <div>
+                    <h1>Pepper</h1>
+                    <p class="subtitle">Wake Word Detector</p>
+                </div>
+            </div>
+            <div class="header-right">
+                <div class="status-badge" id="statusBadge">
+                    <span class="status-dot"></span>
+                    <span class="status-text">Connecting...</span>
+                </div>
+            </div>
+        </header>
+
+        <!-- Main Grid -->
+        <main class="dashboard-grid">
+            <!-- Metric Cards Row -->
+            <div class="metrics-row">
+                <div class="metric-card" id="cardConfidence">
+                    <div class="metric-label">Live Confidence</div>
+                    <div class="metric-value" id="metricConfidence">0.000</div>
+                    <div class="metric-bar-track">
+                        <div class="metric-bar" id="barConfidence" style="width: 0%"></div>
+                    </div>
+                </div>
+                <div class="metric-card" id="cardSmoothed">
+                    <div class="metric-label">Smoothed (EMA)</div>
+                    <div class="metric-value" id="metricSmoothed">0.000</div>
+                    <div class="metric-bar-track">
+                        <div class="metric-bar bar-cyan" id="barSmoothed" style="width: 0%"></div>
+                    </div>
+                </div>
+                <div class="metric-card" id="cardInference">
+                    <div class="metric-label">Inference</div>
+                    <div class="metric-value" id="metricInference">0.0<span class="metric-unit">ms</span></div>
+                </div>
+                <div class="metric-card" id="cardDetections">
+                    <div class="metric-label">Detections</div>
+                    <div class="metric-value" id="metricDetections">0</div>
+                </div>
+                <div class="metric-card" id="cardFPR">
+                    <div class="metric-label">False Positive Rate</div>
+                    <div class="metric-value" id="metricFPR">0.0<span class="metric-unit">%</span></div>
+                </div>
+            </div>
+
+            <!-- Confidence Chart -->
+            <div class="panel panel-wide" id="panelChart">
+                <div class="panel-header">
+                    <h2>📈 Confidence Timeline</h2>
+                    <span class="panel-badge" id="frameCount">0 frames</span>
+                </div>
+                <div class="chart-container">
+                    <canvas id="confidenceChart"></canvas>
+                </div>
+            </div>
+
+            <!-- Spectrogram -->
+            <div class="panel" id="panelSpectrogram">
+                <div class="panel-header">
+                    <h2>🎵 Live Spectrogram</h2>
+                </div>
+                <div class="spectrogram-container">
+                    <canvas id="spectrogramCanvas" width="400" height="200"></canvas>
+                </div>
+            </div>
+
+            <!-- Controls -->
+            <div class="panel" id="panelControls">
+                <div class="panel-header">
+                    <h2>🎚️ Controls</h2>
+                </div>
+                <div class="controls-body">
+                    <div class="control-group">
+                        <label for="thresholdSlider">Detection Threshold</label>
+                        <div class="slider-row">
+                            <input type="range" id="thresholdSlider" min="0" max="100" value="85" class="slider">
+                            <span class="slider-value" id="thresholdValue">0.85</span>
+                        </div>
+                    </div>
+                    <button class="btn btn-warning" id="btnFalsePositive">
+                        ⚠️ Mark False Positive
+                    </button>
+                    <div class="detection-stats" id="detectionStats">
+                        <div class="stat-row">
+                            <span>Total Detections</span>
+                            <span id="statTotal">0</span>
+                        </div>
+                        <div class="stat-row">
+                            <span>False Positives</span>
+                            <span id="statFP">0</span>
+                        </div>
+                        <div class="stat-row">
+                            <span>FP Rate</span>
+                            <span id="statFPRate">0.0%</span>
+                        </div>
+                    </div>
+                    <hr style="margin: 15px 0; border: 0; border-top: 1px solid rgba(255,255,255,0.1);">
+                    <button class="btn btn-sm btn-info" id="btnCollectionMode" onclick="toggleCollectionMode()" style="width: 100%; margin-bottom: 10px;">
+                        🎤 Start Scripted Collection
+                    </button>
+                </div>
+            </div>
+
+            <!-- Detection Log -->
+            <div class="panel panel-wide" id="panelLog">
+                <div class="panel-header">
+                    <h2>📋 Detection Log</h2>
+                    <span class="panel-badge" id="logCount">0 events</span>
+                </div>
+                <div class="log-container" id="logContainer">
+                    <div class="log-empty">No detections yet — say "Pepper" to trigger</div>
+                </div>
+            </div>
+
+            <!-- Active Learning Review Queue -->
+            <div class="panel panel-wide" id="panelReview">
+                <div class="panel-header">
+                    <h2>🎓 Active Learning Review Queue</h2>
+                    <button class="btn btn-sm" onclick="fetchReviewClips()">Refresh Queue</button>
+                </div>
+                <div class="review-container" id="reviewContainer">
+                    <div class="log-empty">Loading clips...</div>
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <!-- Detection Flash Overlay -->
+    <div class="detection-flash" id="detectionFlash"></div>
+
+    <!-- Collection Mode Modal -->
+    <div id="collectionModal" style="display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.8); z-index: 9999; justify-content: center; align-items: center;">
+        <div style="background: #1e1e24; padding: 30px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.1); width: 400px; text-align: center;">
+            <h2 style="margin-top: 0;">Scripted Collection Mode</h2>
+            <div id="collectionPrompt" style="font-size: 24px; font-weight: bold; margin: 30px 0; color: #fff;">Prompt</div>
+            <div style="display: flex; gap: 10px; justify-content: center; margin-bottom: 20px;">
+                <button class="btn btn-sm" onclick="nextCollectionPrompt()">⏭️ Next Prompt</button>
+            </div>
+            <button class="btn btn-sm btn-warning" onclick="toggleCollectionMode()">Stop Collection</button>
+        </div>
+    </div>
+
+    <script src="/static/dashboard.js"></script>
+</body>
+</html>

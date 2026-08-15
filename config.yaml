@@ -1,0 +1,76 @@
+# ============================================================
+# Wake Word Detector — Configuration
+# ============================================================
+
+wake_word:
+  phrase: "pepper"
+  sensitivity: 0.90          # Smoothed-score trigger threshold (0.0-1.0)
+  raw_sensitivity: 0.80      # Raw model score must also exceed this
+  release_threshold: 0.30    # Score must fall below this before re-arming
+  refractory_period: 1.5     # Minimum seconds between independent detections
+  smoothing_window: 4        # Number of frames for EMA smoothing
+  consecutive_hits: 4        # Consecutive frames above both thresholds
+  min_rms_dbfs: -48.0        # Ignore near-silence; set null to disable
+
+audio:
+  sample_rate: 16000
+  channels: 1
+  dtype: "int16"
+  chunk_duration_ms: 80      # 80ms frames (1280 samples)
+  window_duration_s: 1.5     # Sliding window length in seconds
+  device: null               # null = default mic, or device index
+
+features:
+  n_mels: 80
+  n_fft: 512
+  hop_length: 160            # 10ms hop at 16kHz
+  win_length: 400            # 25ms window at 16kHz
+  fmin: 60
+  fmax: 7800
+
+model:
+  # CNN block
+  conv_filters: [32, 64, 128]
+  conv_kernel: [3, 3]
+  pool_sizes: [[2, 2], [2, 2], [2, 1]]
+  
+  # RNN block
+  lstm_units: 64
+  bidirectional: true
+  
+  # Dense head
+  dense_units: 64
+  dropout: 0.3
+
+training:
+  epochs: 100
+  batch_size: 64
+  learning_rate: 0.001
+  lr_patience: 5             # ReduceLROnPlateau patience
+  lr_factor: 0.5
+  early_stop_patience: 15
+  validation_split: 0.1
+  test_split: 0.1
+
+data_generation:
+  num_positive_voices: 60     # TTS voices for positive samples
+  augmentations_per_sample: 10
+  negative_ratio: 1.5         # Negative:Positive ratio; false accepts matter most
+  hard_negative_voices: 20    # Voices used for guaranteed confuser phrases
+  hard_negatives_per_voice: 12
+  hard_negative_augmentations: 10
+  target_duration_s: 1.5      # Each clip padded/trimmed to this
+  noise_snr_range: [0, 20]    # dB range for noise injection
+  pitch_shift_range: [-2, 2]  # Semitones
+  speed_range: [0.85, 1.15]
+  gain_range: [-6, 6]         # dB
+
+dashboard:
+  host: "0.0.0.0"
+  port: 8765
+  update_interval_ms: 100     # Push data every 100ms
+
+paths:
+  data_dir: "data"
+  models_dir: "models"
+  logs_dir: "logs"

@@ -1,0 +1,65 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+venv/
+.venv/
+env/
+
+# ---- Node / Vite ----
+node_modules/
+ui/node_modules/
+ui/dist/
+.vite/
+*.tsbuildinfo
+
+# ---- Build artifacts ----
+build/
+dist_exe/
+*.spec.bak
+sharing/_build/
+
+# ---- Large data (regenerable) ----
+data/processed/
+data/positive/
+data/negative/
+data/noise/
+data/audit/
+data/checkpoints/
+data/logs/
+data/_backup/
+data/imported/
+
+# Live clips: keep the metadata DB in git, not the audio
+data/live/raw/
+data/live/*.db-journal
+data/live/*.db-wal
+data/live/*.db-shm
+
+# ---- Models (large binaries) ----
+models/*.pt
+models/*.keras
+models/*.onnx
+models/registry/**/*.pt
+models/registry/**/*.onnx
+
+# ---- Logs ----
+logs/
+*.log
+
+# ---- Secrets / certs ----
+certs/
+*.pem
+*.key
+*.crt
+.env
+
+# ---- OS ----
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# ---- Sharing packs ----
+*.pepperpack
