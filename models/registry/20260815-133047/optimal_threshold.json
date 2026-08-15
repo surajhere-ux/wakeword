@@ -1,0 +1,8 @@
+{
+  "optimal_threshold": 0.9487990140914917,
+  "auc": 0.9885001490419778,
+  "fpr_at_threshold": 0.03508431866640822,
+  "tpr_at_threshold": 0.9180672268907563,
+  "fpr_target_met": false,
+  "note": "Per-window rate on the augmented test set, not false accepts per hour. Run the real-world evaluation for that."
+}

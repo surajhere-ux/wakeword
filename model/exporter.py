@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from pathlib import Path
 from typing import Optional
 
@@ -32,10 +33,16 @@ class ModelExporter:
         self.models_dir = Path(self.config["paths"]["models_dir"])
         self.spec = frontend_from_config(self.config)
 
+    #: Where a fresh export lands. Deliberately *not* the live model: a
+    #: training run that turns out worse must never overwrite the model that
+    #: works. The registry promotes a version into ``wake_word.onnx``.
+    CANDIDATE_NAME = "candidate.onnx"
+    ACTIVE_NAME = "wake_word.onnx"
+
     def export_to_onnx(self, model_path: Optional[str] = None,
                        output_path: Optional[str] = None, ctx=None) -> dict:
         model_path = model_path or str(self.models_dir / "best_model.pt")
-        output_path = output_path or str(self.models_dir / "wake_word.onnx")
+        output_path = output_path or str(self.models_dir / self.CANDIDATE_NAME)
 
         if ctx:
             ctx.log(f"Loading {Path(model_path).name}")
@@ -78,11 +85,24 @@ class ModelExporter:
         info["frontend"] = self.spec
         info["sidecar"] = str(sidecar)
 
+        # With no model deployed yet there is nothing to protect, so go live
+        # immediately rather than making the first run take an extra step.
+        active = self.models_dir / self.ACTIVE_NAME
+        info["activated"] = False
+        if not active.exists():
+            shutil.copy2(output_path, active)
+            shutil.copy2(sidecar, active.with_suffix(".frontend.json"))
+            info["activated"] = True
+            if ctx:
+                ctx.log("No model was deployed, so this one is now live")
+
         if ctx:
             ctx.log(
                 f"Exported {info['file_size_kb']:.0f} KB "
                 f"(max PyTorch/ONNX difference {validation['max_diff']:.2e})"
             )
+            if not info["activated"]:
+                ctx.log("Activate it on the Models page once you are happy with it")
         logger.info("ONNX model written to %s", output_path)
         return info
 

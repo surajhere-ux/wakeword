@@ -61,8 +61,18 @@ class ModelRegistry:
         target_dir.mkdir(parents=True, exist_ok=True)
 
         shutil.copy2(onnx_path, target_dir / "model.onnx")
+
+        # The front-end spec must keep the *model's* basename, or nothing can
+        # find it: the detector and the evaluator both look for
+        # "<model>.frontend.json" beside the model. Copying it under the
+        # exporter's basename silently left the spec unfindable, and a
+        # PCEN-trained model then ran on raw log-mel dB -- which scores zero
+        # on everything without erroring.
+        spec = onnx_path.with_suffix(".frontend.json")
+        if spec.exists():
+            shutil.copy2(spec, target_dir / "model.frontend.json")
+
         for extra in (
-            onnx_path.with_suffix(".frontend.json"),
             self.models_dir / "best_model.pt",
             self.models_dir / "evaluation.json",
             self.models_dir / "training_history.json",
@@ -128,9 +138,13 @@ class ModelRegistry:
         target = self.models_dir / "wake_word.onnx"
         shutil.copy2(source, target)
 
-        spec = source.parent / "wake_word.frontend.json"
-        if spec.exists():
-            shutil.copy2(spec, target.with_suffix(".frontend.json"))
+        spec = source.with_suffix(".frontend.json")
+        if not spec.exists():
+            raise FileNotFoundError(
+                f"{spec.name} is missing, so there is no way to know which "
+                f"features this model expects. Re-export and re-register it."
+            )
+        shutil.copy2(spec, target.with_suffix(".frontend.json"))
 
         threshold = source.parent / "optimal_threshold.json"
         if threshold.exists():

@@ -392,6 +392,57 @@ class WakeWordTrainer:
                 out.append(torch.sigmoid(logits.float()).cpu().numpy())
         return np.concatenate(out).ravel()
 
+    def _choose_threshold(self, y_true, y_prob, fpr, thresholds,
+                          fpr_target: float = 0.01) -> tuple[float, bool]:
+        """Pick an operating point that favours precision, honestly.
+
+        An always-on detector that fires at random is far more annoying than
+        one that occasionally needs a second try, so the first choice is the
+        lowest threshold whose false-positive rate stays under ``fpr_target``.
+
+        When no usable threshold reaches that -- which happens when the model
+        saturates near 1.0 and a few percent of negatives score high -- the
+        old code clipped to 0.99 and silently reported an operating point it
+        had not actually achieved. Instead, fall back to maximising F0.5,
+        which weights precision over recall, and say so.
+
+        Note this is a *per-window* rate on a deliberately hard, heavily
+        augmented test set. It is not false accepts per hour; for that, run
+        the streaming evaluation in model/eval.py.
+        """
+        usable = (thresholds >= 0.05) & (thresholds <= 0.95)
+
+        strict = np.where((fpr <= fpr_target) & usable)[0]
+        if len(strict):
+            return float(thresholds[strict[-1]]), True
+
+        candidates = thresholds[usable]
+        if not len(candidates):
+            return 0.5, False
+
+        best_score, best_threshold = -1.0, 0.5
+        for threshold in candidates:
+            predicted = y_prob >= threshold
+            tp = float((predicted & (y_true == 1)).sum())
+            fp = float((predicted & (y_true == 0)).sum())
+            fn = float((~predicted & (y_true == 1)).sum())
+            if tp == 0:
+                continue
+            precision = tp / (tp + fp)
+            recall = tp / (tp + fn)
+            # F0.5 -- precision counts about twice as much as recall.
+            f_beta = 1.25 * precision * recall / (0.25 * precision + recall)
+            if f_beta > best_score:
+                best_score, best_threshold = f_beta, float(threshold)
+
+        logger.warning(
+            "No threshold in [0.05, 0.95] reaches a %.0f%% false-positive rate on the "
+            "test set; using the best precision-weighted point (%.3f) instead. "
+            "Run the real-world evaluation to see what this means per hour.",
+            fpr_target * 100, best_threshold,
+        )
+        return best_threshold, False
+
     def evaluate(self, model=None, ctx=None) -> dict:
         """Score the held-out test set and pick an operating threshold."""
         if model is None:
@@ -411,12 +462,8 @@ class WakeWordTrainer:
         fpr, tpr, thresholds = roc_curve(y_true, y_prob)
         roc_auc = float(auc(fpr, tpr))
 
-        # Favour precision: an always-on detector that fires at random is far
-        # more annoying than one that occasionally needs a second try. Pick the
-        # lowest threshold whose false-positive rate stays under 1%.
-        strict = np.where(fpr <= 0.01)[0]
-        idx = int(strict[-1]) if len(strict) else int(np.argmax(tpr - fpr))
-        optimal = float(np.clip(thresholds[idx], 0.05, 0.99))
+        optimal, fpr_target_met = self._choose_threshold(y_true, y_prob, fpr, thresholds)
+        idx = int(np.argmin(np.abs(thresholds - optimal)))
 
         y_pred = (y_prob >= optimal).astype(int)
         precision, recall, f1, _ = precision_recall_fscore_support(
@@ -436,6 +483,11 @@ class WakeWordTrainer:
                 "auc": roc_auc,
                 "fpr_at_threshold": float(fpr[idx]),
                 "tpr_at_threshold": float(tpr[idx]),
+                "fpr_target_met": fpr_target_met,
+                "note": (
+                    "Per-window rate on the augmented test set, not false "
+                    "accepts per hour. Run the real-world evaluation for that."
+                ),
             }, indent=2),
             encoding="utf-8",
         )
@@ -451,6 +503,7 @@ class WakeWordTrainer:
             "recall": round(float(recall), 5),
             "f1": round(float(f1), 5),
             "false_positive_rate": round(float(fpr[idx]), 5),
+            "fpr_target_met": fpr_target_met,
             "confusion_matrix": matrix.tolist(),
             "test_samples": int(len(y_true)),
             "frontend": frontend_from_config(self.config),
@@ -464,6 +517,12 @@ class WakeWordTrainer:
                 f"Test AUC {roc_auc:.4f} | precision {precision:.3f} | "
                 f"recall {recall:.3f} | threshold {optimal:.3f}"
             )
+            if not fpr_target_met:
+                ctx.log(
+                    "This test set is deliberately hard, so the window-level "
+                    "false-positive rate looks high. Run the real-world "
+                    "evaluation to see false triggers per hour."
+                )
         logger.info("\n%s", report)
         return result
 

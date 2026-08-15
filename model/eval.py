@@ -51,8 +51,18 @@ class StreamingEvaluator:
         self.config = load_config(config_path)
         self.model_path = model_path
 
-        spec = load_frontend_spec(Path(model_path).with_suffix(".frontend.json"))
-        self.spec = spec or dict(FRONTEND_V1)
+        sidecar = Path(model_path).with_suffix(".frontend.json")
+        spec = load_frontend_spec(sidecar)
+        if spec is None:
+            # Guessing here is worse than failing: running a PCEN model on raw
+            # log-mel dB produces a detector that never fires, with no error.
+            logger.warning(
+                "%s has no front-end spec; assuming the legacy v1 front-end. "
+                "If this model was trained with PCEN, its scores will be "
+                "meaningless.", Path(model_path).name,
+            )
+            spec = dict(FRONTEND_V1)
+        self.spec = spec
 
         options = ort.SessionOptions()
         options.intra_op_num_threads = max(1, (Path(model_path).exists() and 4) or 1)
@@ -71,8 +81,22 @@ class StreamingEvaluator:
         self.chunk = int(self.sr * self.config["audio"]["chunk_duration_ms"] / 1000)
 
     def _scores(self, audio: np.ndarray) -> np.ndarray:
-        """Per-frame smoothed scores for a whole recording."""
+        """Per-frame smoothed scores for a whole recording.
+
+        The clip is preceded by a window of silence. In a live stream audio has
+        always been flowing, so the analysis window is already full and the
+        smoother already settled when a word arrives. Scoring a bare clip
+        instead spends the first ~1.5 s filling the buffer and warming up the
+        EMA, during which anything said early is scored against a
+        half-empty window -- which made real recordings peak around 0.6-0.8
+        instead of the 0.99 they actually reach.
+        """
         extractor = StreamingFeatureExtractor(spec=self.spec)
+        audio = np.concatenate([
+            np.zeros(extractor.n_samples + self.chunk, dtype=np.float32),
+            np.asarray(audio, dtype=np.float32),
+        ])
+
         smoothed = []
         ema = 0.0
 

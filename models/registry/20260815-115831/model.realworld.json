@@ -1,0 +1,137 @@
+{
+  "model": "models\\registry\\20260815-115831\\model.onnx",
+  "sweep": [
+    {
+      "threshold": 0.3,
+      "false_accepts": 52,
+      "false_accepts_per_hour": 703.76,
+      "recall": 1.0,
+      "detected": 200,
+      "positives": 200,
+      "background_hours": 0.074
+    },
+    {
+      "threshold": 0.35,
+      "false_accepts": 48,
+      "false_accepts_per_hour": 649.62,
+      "recall": 1.0,
+      "detected": 200,
+      "positives": 200,
+      "background_hours": 0.074
+    },
+    {
+      "threshold": 0.4,
+      "false_accepts": 46,
+      "false_accepts_per_hour": 622.56,
+      "recall": 1.0,
+      "detected": 200,
+      "positives": 200,
+      "background_hours": 0.074
+    },
+    {
+      "threshold": 0.45,
+      "false_accepts": 41,
+      "false_accepts_per_hour": 554.89,
+      "recall": 1.0,
+      "detected": 200,
+      "positives": 200,
+      "background_hours": 0.074
+    },
+    {
+      "threshold": 0.5,
+      "false_accepts": 37,
+      "false_accepts_per_hour": 500.75,
+      "recall": 1.0,
+      "detected": 200,
+      "positives": 200,
+      "background_hours": 0.074
+    },
+    {
+      "threshold": 0.55,
+      "false_accepts": 33,
+      "false_accepts_per_hour": 446.62,
+      "recall": 0.995,
+      "detected": 199,
+      "positives": 200,
+      "background_hours": 0.074
+    },
+    {
+      "threshold": 0.6,
+      "false_accepts": 28,
+      "false_accepts_per_hour": 378.95,
+      "recall": 0.99,
+      "detected": 198,
+      "positives": 200,
+      "background_hours": 0.074
+    },
+    {
+      "threshold": 0.65,
+      "false_accepts": 22,
+      "false_accepts_per_hour": 297.74,
+      "recall": 0.985,
+      "detected": 197,
+      "positives": 200,
+      "background_hours": 0.074
+    },
+    {
+      "threshold": 0.7,
+      "false_accepts": 12,
+      "false_accepts_per_hour": 162.41,
+      "recall": 0.98,
+      "detected": 196,
+      "positives": 200,
+      "background_hours": 0.074
+    },
+    {
+      "threshold": 0.75,
+      "false_accepts": 7,
+      "false_accepts_per_hour": 94.74,
+      "recall": 0.975,
+      "detected": 195,
+      "positives": 200,
+      "background_hours": 0.074
+    },
+    {
+      "threshold": 0.8,
+      "false_accepts": 4,
+      "false_accepts_per_hour": 54.14,
+      "recall": 0.965,
+      "detected": 193,
+      "positives": 200,
+      "background_hours": 0.074
+    },
+    {
+      "threshold": 0.85,
+      "false_accepts": 3,
+      "false_accepts_per_hour": 40.6,
+      "recall": 0.94,
+      "detected": 188,
+      "positives": 200,
+      "background_hours": 0.074
+    },
+    {
+      "threshold": 0.9,
+      "false_accepts": 1,
+      "false_accepts_per_hour": 13.53,
+      "recall": 0.9,
+      "detected": 180,
+      "positives": 200,
+      "background_hours": 0.074
+    },
+    {
+      "threshold": 0.95,
+      "false_accepts": 0,
+      "false_accepts_per_hour": 0.0,
+      "recall": 0.855,
+      "detected": 171,
+      "positives": 200,
+      "background_hours": 0.074
+    }
+  ],
+  "recommended_threshold": 0.95,
+  "recall_at_recommended": 0.855,
+  "false_accepts_per_hour": 0.0,
+  "background_clips": 76,
+  "positive_clips": 200,
+  "background_hours": 0.074
+}

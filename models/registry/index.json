@@ -1,5 +1,62 @@
 [
   {
+    "id": "20260815-133047",
+    "name": "pcen-v2-noise-balanced",
+    "created_at": 1786780847.7052598,
+    "created_str": "2026-08-15 13:30",
+    "wake_word": "pepper",
+    "path": "models\\registry\\20260815-133047\\model.onnx",
+    "size_kb": 3075.7,
+    "metrics": {
+      "auc": 0.9885,
+      "threshold": 0.9488,
+      "accuracy": 0.95013,
+      "precision": 0.9235,
+      "recall": 0.91807,
+      "f1": 0.92078,
+      "false_positive_rate": 0.03508,
+      "fpr_target_met": false,
+      "confusion_matrix": [
+        [
+          4978,
+          181
+        ],
+        [
+          195,
+          2185
+        ]
+      ],
+      "test_samples": 7539,
+      "frontend": {
+        "version": 2,
+        "sample_rate": 16000,
+        "n_mels": 80,
+        "n_fft": 512,
+        "hop_length": 160,
+        "win_length": 400,
+        "fmin": 60.0,
+        "fmax": 7800.0,
+        "n_frames": 151,
+        "center": false,
+        "power": 1.0,
+        "normalization": "pcen",
+        "pcen": {
+          "time_constant": 0.4,
+          "alpha": 0.98,
+          "delta": 2.0,
+          "r": 0.5,
+          "eps": 1e-06
+        }
+      },
+      "realworld_recall": 0.905,
+      "realworld_fa_per_hour": 0.0,
+      "realworld_threshold": 0.75
+    },
+    "dataset": {},
+    "notes": "PCEN front-end, real background noise, 3.2:1 balance",
+    "active": false
+  },
+  {
     "id": "20260815-115831",
     "name": "baseline",
     "created_at": 1786775311.0761187,
@@ -7,7 +64,11 @@
     "wake_word": "pepper",
     "path": "models\\registry\\20260815-115831\\model.onnx",
     "size_kb": 3071.7,
-    "metrics": {},
+    "metrics": {
+      "realworld_recall": 0.855,
+      "realworld_fa_per_hour": 0.0,
+      "realworld_threshold": 0.95
+    },
     "dataset": {},
     "notes": "Imported from models/ before the registry existed",
     "active": false

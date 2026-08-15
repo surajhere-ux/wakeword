@@ -1,4 +1,6 @@
 {
-  "optimal_threshold": 0.6627284288406372,
-  "auc": 0.9952317557718532
+  "optimal_threshold": 0.75,
+  "source": "realworld_sweep",
+  "recall": 0.905,
+  "false_accepts_per_hour": 0.0
 }

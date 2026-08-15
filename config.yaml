@@ -1,74 +1,47 @@
-# ============================================================
-# Pepper — Wake Word Detector configuration
-#
-# Every key in this file is read by code. Dead keys from the
-# previous version have been removed or wired up.
-# ============================================================
-
 wake_word:
-  phrase: "pepper"
-
-  # Trigger thresholds. `sensitivity` is applied to the smoothed (EMA) score.
-  # If `use_optimal_threshold` is true the value in
-  # models/optimal_threshold.json overrides `sensitivity` at startup.
-  sensitivity: 0.70
+  phrase: pepper
+  sensitivity: 0.75
   use_optimal_threshold: true
-
-  raw_sensitivity: 0.50      # Raw per-frame score must also clear this
-  release_threshold: 0.30    # Score must fall below this before re-arming
-  consecutive_hits: 2        # Frames above both thresholds before firing
-  refractory_period: 1.5     # Minimum seconds between independent detections
-  smoothing_window: 4        # EMA window (alpha = 2 / (window + 1))
-
+  raw_sensitivity: 0.5
+  release_threshold: 0.3
+  consecutive_hits: 2
+  refractory_period: 1.5
+  smoothing_window: 4
 audio:
   sample_rate: 16000
   channels: 1
-  chunk_duration_ms: 80      # 80 ms frames (1280 samples) -> 12.5 inferences/s
-  device: null               # null = default mic, or a device index
-
-# ------------------------------------------------------------
-# Voice activity / energy gate
-# Skips inference entirely on silence, which both prevents
-# noise-driven false accepts and cuts idle CPU.
-# ------------------------------------------------------------
+  chunk_duration_ms: 80
+  device: null
 vad:
   enabled: true
-  min_rms_dbfs: -55.0        # Below this the frame is treated as silence
-  hangover_frames: 12        # Keep running this many frames after speech stops
-  use_webrtc: false          # Optional stricter speech gate (needs webrtcvad)
-  webrtc_aggressiveness: 2   # 0-3, higher = more aggressive filtering
-
+  min_rms_dbfs: -55.0
+  hangover_frames: 12
+  use_webrtc: false
+  webrtc_aggressiveness: 2
 features:
   n_mels: 80
   n_fft: 512
-  hop_length: 160            # 10 ms hop at 16 kHz
-  win_length: 400            # 25 ms window at 16 kHz
+  hop_length: 160
+  win_length: 400
   fmin: 60
   fmax: 7800
-
-  # Per-sample normalization. This is the single most important setting
-  # for noise/music robustness -- raw dB values shift with the noise floor.
-  #   pcen  - per-channel energy normalization (recommended)
-  #   cmvn  - per-window mean/variance normalization
-  #   none  - raw log-mel dB (legacy behaviour of the first model)
-  normalization: "pcen"
-
+  normalization: pcen
   pcen:
-    time_constant: 0.400
+    time_constant: 0.4
     alpha: 0.98
     delta: 2.0
     r: 0.5
-    eps: 0.000001
-
+    eps: 1.0e-06
 model:
-  # Conv stack: (out_channels per block). Pooling is (2,2), (2,2), (2,1).
-  conv_filters: [64, 128, 256]
+  conv_filters:
+  - 64
+  - 128
+  - 256
   attention_dim: 128
   attention_heads: 4
   conv_dropout: 0.1
   head_dropout: 0.4
   dense_units: 128
-
 training:
   epochs: 100
   batch_size: 64
@@ -78,16 +51,10 @@ training:
   early_stop_patience: 15
   validation_split: 0.1
   test_split: 0.1
-
-  # Loss weighting. >1.0 favours recall (hear me more), <1.0 favours
-  # precision (fire less). For an always-on detector false accepts are
-  # far more annoying than a missed trigger, but the previous run had an
-  # accidental 0.575 which crushed recall. 1.0 = balanced by class counts.
   pos_weight_scale: 1.0
-  use_amp: true              # Mixed precision on CUDA
-  num_workers: 0            # >0 crashes torch on Windows with memory-mapped data
-  target_neg_pos_ratio: 3.0  # Desired negative:positive balance after augmentation
-
+  use_amp: true
+  num_workers: 0
+  target_neg_pos_ratio: 3.0
 data_generation:
   num_positive_voices: 60
   augmentations_per_sample: 10
@@ -96,83 +63,63 @@ data_generation:
   hard_negatives_per_voice: 12
   hard_negative_augmentations: 10
   target_duration_s: 1.5
-  reverb_probability: 0.35    # Room acoustics, from a cached impulse-response bank
-  noise_snr_range: [0, 20]
-
-  # Total dataset size, and how many worker processes build it.
-  # Augmentation counts are derived from these plus target_neg_pos_ratio,
-  # rather than being fixed per class -- fixing them per class is what
-  # produced a training set that was 62% positive.
+  reverb_probability: 0.35
+  noise_snr_range:
+  - 0
+  - 20
   max_samples: 70000
-  max_augmentations_per_source: 40   # Stops a handful of clips becoming hundreds of near-copies
-  workers: "auto"
-  pitch_shift_range: [-2, 2]
-  speed_range: [0.85, 1.15]
-  gain_range: [-6, 6]
-
-  # Real-world background noise mixed into training samples.
-  # Sourced from data/noise/ (populated from clips labelled `background`
-  # plus any music/TV files you add). This is what makes the model
-  # survive music playing in the room.
+  max_augmentations_per_source: 40
+  workers: auto
+  pitch_shift_range:
+  - -2
+  - 2
+  speed_range:
+  - 0.85
+  - 1.15
+  gain_range:
+  - -6
+  - 6
   background_noise:
     enabled: true
-    noise_dir: "data/noise"
-    snr_range: [0, 25]       # dB SNR when mixing noise under speech
-    p_positive: 0.7          # Fraction of positives that get background noise
+    noise_dir: data/noise
+    snr_range:
+    - 0
+    - 25
+    p_positive: 0.7
     p_negative: 0.5
-    noise_only_negatives: 800  # Pure-noise clips added as negatives
-
-# ------------------------------------------------------------
-# Runtime / deployment
-# ------------------------------------------------------------
+    noise_only_negatives: 800
 runtime:
-  # ONNX Runtime threading. Defaults spin-wait across every core, which is
-  # what caused the ~60% CPU usage. Keep these at 1 for an always-on detector.
   intra_op_threads: 1
   inter_op_threads: 1
   disable_spinning: true
-  provider: "cpu"            # cpu | cuda | directml | auto
-
-  # Deploy mode: no dashboard push, no auto-capture, minimum CPU.
+  provider: cpu
   deploy_mode: false
-
-  # Active-learning auto capture while listening
   capture:
     enabled: true
     near_miss_threshold: 0.45
-    candidate_enter: 0.30
-    candidate_exit: 0.20
-    background_sample_rate: 0.001   # Probability per frame
-    max_clips_per_minute: 6         # Rate limit; prevents disk spam
+    candidate_enter: 0.3
+    candidate_exit: 0.2
+    background_sample_rate: 0.001
+    max_clips_per_minute: 6
     pre_seconds: 2.0
     post_seconds: 1.5
-
-  # Adaptive threshold: raise the bar when the room is noisy.
   adaptive_threshold:
     enabled: false
     noise_floor_window_s: 10.0
     max_boost: 0.15
-
-  # POST a JSON payload to this URL on every detection. null = disabled.
   webhook_url: null
-
 server:
-  host: "0.0.0.0"
+  host: 0.0.0.0
   port: 8765
-  update_interval_ms: 100    # Live telemetry push interval
-  # Browsers block microphone access over plain http:// on a LAN IP.
-  # Enable TLS to record from a phone; a self-signed cert is generated
-  # automatically into certs/ on first run.
+  update_interval_ms: 100
   https: false
   https_port: 8443
-  cert_dir: "certs"
-
+  cert_dir: certs
 sharing:
-  contributor_name: "me"
-  pack_dir: "data/packs"
-  import_dir: "data/imported"
-
+  contributor_name: me
+  pack_dir: data/packs
+  import_dir: data/imported
 paths:
-  data_dir: "data"
-  models_dir: "models"
-  logs_dir: "logs"
+  data_dir: data
+  models_dir: models
+  logs_dir: logs
