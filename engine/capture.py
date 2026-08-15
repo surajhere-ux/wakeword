@@ -1,202 +1,220 @@
+"""Rolling audio capture for active learning.
+
+Keeps the last few seconds of microphone audio so that when something
+interesting happens -- a trigger, a near miss, a random background sample --
+the clip can be written *including the audio that led up to it*.
+
+Changes from the first version:
+
+* The worker blocks on the queue instead of polling ten times a second.
+* One SQLite connection is reused (via :class:`ClipRepository`) instead of
+  opening a new one per clip.
+* Captures are rate limited. Near misses were firing every 2-5 seconds while
+  music played, which filled the disk and burned CPU on WAV writes.
+* Clips are content-hashed on write, so duplicates never enter the dataset.
+"""
+
+from __future__ import annotations
+
+import queue
+import threading
 import time
 import uuid
-import threading
-import sqlite3
-import json
-import queue
+from collections import deque
+from pathlib import Path
+from typing import Optional
+
 import numpy as np
 import soundfile as sf
-from pathlib import Path
+
+from data_store import ClipRepository
 from utils.logger import get_logger
 
 logger = get_logger("engine.capture")
 
+_SENTINEL = object()
+
+
 class RollingCapture:
-    """
-    Maintains a rolling buffer of microphone audio.
-    When a candidate event occurs, it waits for post-context,
-    then saves a 3.5s clip to disk and writes metadata to SQLite.
-    """
-    def __init__(self, sample_rate=16000, pre_seconds=2.0, post_seconds=1.5, base_dir="data/live"):
+    """Pre/post-roll audio buffer that persists clips through the repository."""
+
+    def __init__(
+        self,
+        repo: ClipRepository,
+        sample_rate: int = 16000,
+        pre_seconds: float = 2.0,
+        post_seconds: float = 1.5,
+        base_dir: str = "data/live",
+        max_clips_per_minute: int = 6,
+    ):
+        self.repo = repo
         self.sample_rate = sample_rate
         self.pre_samples = int(pre_seconds * sample_rate)
         self.post_samples = int(post_seconds * sample_rate)
-        self.total_samples = self.pre_samples + self.post_samples
-        
-        self.base_dir = Path(base_dir)
-        self.raw_dir = self.base_dir / "raw"
+        self.max_clips_per_minute = max_clips_per_minute
+
+        self.raw_dir = Path(base_dir) / "raw"
         self.raw_dir.mkdir(parents=True, exist_ok=True)
-        
-        self.db_path = self.base_dir / "metadata.db"
-        self._init_db()
-        
-        # Buffer to keep pre_samples
-        self.buffer_size = self.pre_samples + int(sample_rate * 2.0) # padding
-        self.audio_buffer = np.zeros(self.buffer_size, dtype=np.float32)
-        self.buffer_pos = 0
+
+        # Extra headroom so post-roll is always available when a job matures.
+        self.buffer_size = self.pre_samples + self.post_samples + sample_rate
+        self._buffer = np.zeros(self.buffer_size, dtype=np.float32)
         self._lock = threading.Lock()
-        
-        # Capture queue and worker thread
-        self.capture_queue = queue.Queue()
-        self.running = True
-        self.worker_thread = threading.Thread(target=self._capture_worker, daemon=True)
-        self.worker_thread.start()
-        
-    def _init_db(self):
-        """Initialize the SQLite database schema."""
-        conn = sqlite3.connect(self.db_path)
-        c = conn.cursor()
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS clips (
-                clip_id TEXT PRIMARY KEY,
-                audio_path TEXT,
-                recorded_at TEXT,
-                session_id TEXT,
-                source TEXT,
-                speaker_id TEXT,
-                device_id TEXT,
-                candidate_type TEXT,
-                raw_peak_score REAL,
-                smoothed_peak_score REAL,
-                threshold REAL,
-                score_trace TEXT,
-                candidate_start_ms INTEGER,
-                candidate_end_ms INTEGER,
-                stt_primary TEXT,
-                stt_secondary TEXT,
-                label TEXT,
-                label_source TEXT,
-                notes TEXT
-            )
-        """)
-        conn.commit()
-        conn.close()
 
-    def push_audio(self, chunk: np.ndarray):
-        """Feed live audio chunks into the rolling buffer."""
+        self._queue: queue.Queue = queue.Queue(maxsize=64)
+        self._recent: deque[float] = deque(maxlen=max(1, max_clips_per_minute))
+        self._running = True
+        self._saved = 0
+        self._dropped = 0
+
+        self._worker = threading.Thread(
+            target=self._capture_worker, name="rolling-capture", daemon=True
+        )
+        self._worker.start()
+
+    # -- audio in ----------------------------------------------------------
+
+    def push_audio(self, chunk: np.ndarray) -> None:
+        chunk = np.asarray(chunk, dtype=np.float32).reshape(-1)
+        n = len(chunk)
+        if n == 0:
+            return
         with self._lock:
-            n = len(chunk)
             if n >= self.buffer_size:
-                self.audio_buffer[:] = chunk[-self.buffer_size:]
-                self.buffer_pos = 0
+                self._buffer[:] = chunk[-self.buffer_size:]
             else:
-                space = self.buffer_size - self.buffer_pos
-                if n <= space:
-                    self.audio_buffer[self.buffer_pos:self.buffer_pos + n] = chunk
-                    self.buffer_pos += n
-                else:
-                    self.audio_buffer[self.buffer_pos:] = chunk[:space]
-                    remaining = n - space
-                    self.audio_buffer[:remaining] = chunk[space:]
-                    self.buffer_pos = remaining
+                self._buffer[:-n] = self._buffer[n:]
+                self._buffer[-n:] = chunk
 
-    def _get_recent_audio(self, duration_samples: int) -> np.ndarray:
-        """Get the most recent samples from the rolling buffer."""
-        if duration_samples > self.buffer_size:
-            duration_samples = self.buffer_size
-            
-        out = np.zeros(duration_samples, dtype=np.float32)
-        if self.buffer_pos >= duration_samples:
-            out[:] = self.audio_buffer[self.buffer_pos - duration_samples : self.buffer_pos]
-        else:
-            part1 = duration_samples - self.buffer_pos
-            out[:part1] = self.audio_buffer[-part1:]
-            out[part1:] = self.audio_buffer[:self.buffer_pos]
-        return out
-
-    def trigger_capture(self, metadata: dict):
-        """
-        Called when a candidate is detected (trigger, near_miss, or background).
-        Snapshots the pre-audio immediately, and queues the job to collect post-audio.
-        """
+    def _recent_audio(self, n_samples: int) -> np.ndarray:
+        n_samples = min(n_samples, self.buffer_size)
         with self._lock:
-            pre_audio = self._get_recent_audio(self.pre_samples).copy()
-            
-        job = {
-            "clip_id": str(uuid.uuid4()),
-            "pre_audio": pre_audio,
-            "metadata": metadata,
-            "trigger_time": time.time(),
-            "target_time": time.time() + (self.post_samples / self.sample_rate)
-        }
-        self.capture_queue.put(job)
-        logger.info(f"Queued capture {job['clip_id']} ({metadata.get('candidate_type')})")
+            return self._buffer[-n_samples:].copy()
 
-    def _capture_worker(self):
-        """Background thread that waits for post-audio and saves the clip."""
-        pending_jobs = []
-        while self.running:
-            # Get new jobs
+    # -- triggering --------------------------------------------------------
+
+    def rate_limited(self) -> bool:
+        """True if we have already saved our quota for the last minute."""
+        if self.max_clips_per_minute <= 0:
+            return True
+        now = time.time()
+        while self._recent and now - self._recent[0] > 60.0:
+            self._recent.popleft()
+        return len(self._recent) >= self.max_clips_per_minute
+
+    def trigger_capture(self, metadata: dict) -> Optional[str]:
+        """Snapshot the pre-roll now; the worker adds the post-roll later."""
+        if not self._running:
+            return None
+
+        if self.rate_limited():
+            self._dropped += 1
+            if self._dropped % 20 == 1:
+                logger.info(
+                    "Capture rate limit reached (%d/min); %d clips skipped so far",
+                    self.max_clips_per_minute, self._dropped,
+                )
+            return None
+
+        clip_id = str(uuid.uuid4())
+        job = {
+            "clip_id": clip_id,
+            "pre_audio": self._recent_audio(self.pre_samples),
+            "metadata": metadata,
+            "ready_at": time.time() + self.post_samples / self.sample_rate,
+        }
+
+        try:
+            self._queue.put_nowait(job)
+        except queue.Full:
+            self._dropped += 1
+            return None
+
+        self._recent.append(time.time())
+        return clip_id
+
+    # -- worker ------------------------------------------------------------
+
+    def _capture_worker(self) -> None:
+        """Blocks on the queue, then waits out each job's post-roll."""
+        pending: list[dict] = []
+
+        while self._running or pending:
+            # Sleep exactly as long as the soonest pending job needs.
+            if pending:
+                timeout = max(0.0, min(j["ready_at"] for j in pending) - time.time())
+            else:
+                timeout = 1.0
+
             try:
-                while True:
-                    job = self.capture_queue.get_nowait()
-                    pending_jobs.append(job)
+                job = self._queue.get(timeout=timeout)
+                if job is _SENTINEL:
+                    break
+                pending.append(job)
             except queue.Empty:
                 pass
-                
-            # Process pending jobs
-            now = time.time()
-            remaining_jobs = []
-            for job in pending_jobs:
-                if now >= job["target_time"]:
-                    self._finish_capture(job)
-                else:
-                    remaining_jobs.append(job)
-            
-            pending_jobs = remaining_jobs
-            time.sleep(0.1)
-            
-    def _finish_capture(self, job):
-        """Collect post audio, stitch it, save WAV and metadata."""
-        with self._lock:
-            post_audio = self._get_recent_audio(self.post_samples).copy()
-            
-        full_audio = np.concatenate([job["pre_audio"], post_audio])
-        clip_id = job["clip_id"]
-        audio_path = self.raw_dir / f"{clip_id}.wav"
-        
-        # Save WAV (16kHz mono PCM)
-        sf.write(audio_path, full_audio, self.sample_rate, subtype='PCM_16')
-        
-        # Save Metadata
-        meta = job["metadata"]
-        
-        # Ensure all fields exist
-        row = (
-            clip_id,
-            str(audio_path.absolute()),
-            meta.get("recorded_at", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
-            meta.get("session_id", "default-session"),
-            meta.get("source", "live_microphone"),
-            meta.get("speaker_id", ""),
-            meta.get("device_id", "default"),
-            meta.get("candidate_type", "unknown"),
-            meta.get("raw_peak_score", 0.0),
-            meta.get("smoothed_peak_score", 0.0),
-            meta.get("threshold", 0.85),
-            json.dumps(meta.get("score_trace", [])),
-            meta.get("candidate_start_ms", 0),
-            meta.get("candidate_end_ms", 0),
-            "", # stt_primary
-            "", # stt_secondary
-            "unreviewed", # label
-            None, # label_source
-            ""  # notes
-        )
-        
-        try:
-            conn = sqlite3.connect(self.db_path)
-            c = conn.cursor()
-            c.execute("""
-                INSERT INTO clips VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-            """, row)
-            conn.commit()
-            conn.close()
-            logger.info(f"Saved live clip: {audio_path.name}")
-        except Exception as e:
-            logger.error(f"Failed to save metadata for {clip_id}: {e}")
 
-    def stop(self):
-        self.running = False
-        if self.worker_thread.is_alive():
-            self.worker_thread.join(timeout=2.0)
+            now = time.time()
+            due = [j for j in pending if now >= j["ready_at"]]
+            pending = [j for j in pending if now < j["ready_at"]]
+
+            for job in due:
+                try:
+                    self._finish_capture(job)
+                except Exception as exc:
+                    logger.error("Failed to save clip %s: %s", job["clip_id"], exc)
+
+    def _finish_capture(self, job: dict) -> None:
+        post_audio = self._recent_audio(self.post_samples)
+        audio = np.concatenate([job["pre_audio"], post_audio])
+
+        clip_id = job["clip_id"]
+        meta = job["metadata"]
+        audio_path = self.raw_dir / f"{clip_id}.wav"
+
+        sf.write(str(audio_path), audio, self.sample_rate, subtype="PCM_16")
+
+        stored = self.repo.add_clip(
+            audio_path=audio_path,
+            audio=audio,
+            clip_id=clip_id,
+            source=meta.get("source", "live_microphone"),
+            contributor=meta.get("contributor", "me"),
+            candidate_type=meta.get("candidate_type", "triggered"),
+            label=meta.get("label", "unreviewed"),
+            tags=meta.get("tags"),
+            prompt=meta.get("prompt"),
+            session_id=meta.get("session_id", ""),
+            speaker_id=meta.get("speaker_id", ""),
+            device_id=meta.get("device_id", "default"),
+            sample_rate=self.sample_rate,
+            raw_peak_score=meta.get("raw_peak_score", 0.0),
+            smoothed_peak_score=meta.get("smoothed_peak_score", 0.0),
+            threshold=meta.get("threshold", 0.0),
+            score_trace=meta.get("score_trace"),
+            label_source=meta.get("label_source"),
+            notes=meta.get("notes", ""),
+        )
+
+        if stored is None:
+            # Byte-identical clip already on disk -- do not keep a second copy.
+            audio_path.unlink(missing_ok=True)
+            return
+
+        self._saved += 1
+        logger.debug("Saved clip %s (%s)", clip_id, meta.get("candidate_type"))
+
+    # -- lifecycle ---------------------------------------------------------
+
+    @property
+    def stats(self) -> dict:
+        return {"saved": self._saved, "skipped": self._dropped, "queued": self._queue.qsize()}
+
+    def stop(self) -> None:
+        self._running = False
+        try:
+            self._queue.put_nowait(_SENTINEL)
+        except queue.Full:
+            pass
+        if self._worker.is_alive():
+            self._worker.join(timeout=3.0)

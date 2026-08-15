@@ -1,60 +1,128 @@
-import os
-import sys
+"""Offline vs streaming front-end parity.
+
+If these diverge, the model is trained on one distribution and evaluated on
+another, and accuracy quietly collapses. The incremental streaming extractor
+must reproduce the offline pipeline exactly.
+"""
+
 import numpy as np
 import pytest
 
-from utils.audio_utils import audio_to_mel_spectrogram, load_config
 from engine.feature_extractor import StreamingFeatureExtractor
+from utils.audio_utils import (
+    FRONTEND_V1,
+    FRONTEND_V2,
+    Frontend,
+    frontend_from_config,
+    load_config,
+    spec_n_samples,
+)
 
-def test_feature_parity():
-    """Ensure that offline and streaming feature extractors produce numerically identical outputs."""
-    config_path = "config.yaml"
-    config = load_config(config_path)
-    
-    sr = config["audio"]["sample_rate"]
-    target_samples = int(sr * config["data_generation"]["target_duration_s"])
-    
-    # Generate random audio
-    np.random.seed(42)
-    audio = np.random.randn(target_samples).astype(np.float32)
-    
-    # Offline extraction
-    feat_cfg = config["features"]
-    offline_mel = audio_to_mel_spectrogram(
-        audio,
-        sr=sr,
-        n_mels=feat_cfg["n_mels"],
-        n_fft=feat_cfg["n_fft"],
-        hop_length=feat_cfg["hop_length"],
-        win_length=feat_cfg["win_length"],
-        fmin=feat_cfg["fmin"],
-        fmax=feat_cfg["fmax"],
+TOLERANCE = 1e-5
+
+
+def _speechlike(n: int, seed: int = 0) -> np.ndarray:
+    """Deterministic broadband signal with speech-ish amplitude modulation."""
+    rng = np.random.default_rng(seed)
+    t = np.arange(n) / 16000.0
+    carrier = sum(
+        np.sin(2 * np.pi * f * t) / (i + 1)
+        for i, f in enumerate((120.0, 340.0, 810.0, 1_900.0, 3_400.0))
     )
-    
-    # Streaming extraction
-    extractor = StreamingFeatureExtractor(config_path)
-    chunk_size = 1280
-    
-    # Feed audio chunk by chunk
-    for i in range(0, target_samples, chunk_size):
-        chunk = audio[i:i+chunk_size]
-        extractor.push_audio(chunk)
-        
-    streaming_mel = extractor.get_features()
-    
-    # Squeeze the channel dim from streaming output
-    streaming_mel_sq = np.squeeze(streaming_mel, axis=-1)
-    
-    # In some cases, librosa offline might produce one less/more frame than the streaming padding
-    # Let's compare up to the minimum length
-    min_len = min(offline_mel.shape[0], streaming_mel_sq.shape[0])
-    
-    # Check max difference
-    diff = np.abs(offline_mel[:min_len] - streaming_mel_sq[:min_len])
-    max_diff = np.max(diff)
-    
-    print(f"Max difference between offline and streaming features: {max_diff}")
-    assert max_diff < 1e-5, f"Numerical parity failed! Max diff: {max_diff}"
+    envelope = 0.5 + 0.5 * np.sin(2 * np.pi * 3.1 * t)
+    noise = rng.normal(0, 0.05, n)
+    return (0.3 * carrier * envelope + noise).astype(np.float32)
 
-if __name__ == "__main__":
-    test_feature_parity()
+
+def _stream(extractor: StreamingFeatureExtractor, audio: np.ndarray, chunk: int):
+    for i in range(0, len(audio), chunk):
+        extractor.push_audio(audio[i : i + chunk])
+
+
+@pytest.mark.parametrize("chunk_samples", [1280, 160, 512, 2000])
+def test_incremental_mel_matches_offline(chunk_samples):
+    """The rolling mel buffer must equal a full offline mel of the same window."""
+    spec = FRONTEND_V2
+    frontend = Frontend(spec)
+    extractor = StreamingFeatureExtractor(spec=spec)
+
+    # Stream well past one window so the buffer holds only real audio.
+    audio = _speechlike(extractor.n_samples * 3, seed=1)
+    _stream(extractor, audio, chunk_samples)
+
+    window = extractor.get_audio_snapshot()
+    expected = frontend.mel(window)
+    actual = extractor.get_mel()
+
+    assert actual.shape == expected.shape
+    assert np.abs(actual - expected).max() < TOLERANCE, (
+        f"incremental mel diverged by {np.abs(actual - expected).max():.2e} "
+        f"at chunk={chunk_samples}"
+    )
+
+
+@pytest.mark.parametrize("chunk_samples", [1280, 320])
+def test_streaming_features_match_offline(chunk_samples):
+    """End-to-end: streamed model input equals offline model input."""
+    spec = FRONTEND_V2
+    frontend = Frontend(spec)
+    extractor = StreamingFeatureExtractor(spec=spec)
+
+    audio = _speechlike(extractor.n_samples * 3, seed=2)
+    _stream(extractor, audio, chunk_samples)
+
+    expected = frontend.model_input(extractor.get_audio_snapshot())
+    actual = extractor.get_features()
+
+    assert actual.shape == expected.shape == (spec["n_frames"], spec["n_mels"], 1)
+    assert np.abs(actual - expected).max() < TOLERANCE
+
+
+def test_legacy_v1_frontend_still_matches():
+    """The v1 path must keep working so an existing ONNX model stays valid."""
+    spec = FRONTEND_V1
+    frontend = Frontend(spec)
+    extractor = StreamingFeatureExtractor(spec=spec)
+
+    audio = _speechlike(extractor.n_samples * 2, seed=3)
+    _stream(extractor, audio, 1280)
+
+    expected = frontend.model_input(extractor.get_audio_snapshot())
+    actual = extractor.get_features()
+
+    assert actual.shape == expected.shape
+    assert np.abs(actual - expected).max() < TOLERANCE
+
+
+def test_window_length_derives_from_frame_count():
+    """Frames, not seconds, define the window -- otherwise streaming drifts."""
+    assert spec_n_samples(FRONTEND_V2) == 512 + 150 * 160
+    assert spec_n_samples(FRONTEND_V1) == 150 * 160
+
+
+def test_pcen_is_deterministic_and_bounded():
+    """PCEN must be reproducible and must actually compress dynamic range."""
+    frontend = Frontend(FRONTEND_V2)
+    quiet = _speechlike(frontend.n_samples, seed=4) * 0.02
+    loud = quiet * 40.0
+
+    a = frontend.features(quiet)
+    b = frontend.features(quiet)
+    assert np.array_equal(a, b), "PCEN is not deterministic"
+
+    loud_feats = frontend.features(loud)
+    # A 32 dB level change must not move PCEN output anywhere near that much.
+    assert np.abs(loud_feats - a).max() < 5.0
+
+
+def test_config_frontend_is_consistent():
+    """The spec built from config.yaml must be internally coherent."""
+    spec = frontend_from_config(load_config("config.yaml"))
+    extractor = StreamingFeatureExtractor(spec=spec)
+    frontend = Frontend(spec)
+
+    audio = _speechlike(extractor.n_samples * 2, seed=5)
+    _stream(extractor, audio, 1280)
+
+    expected = frontend.model_input(extractor.get_audio_snapshot())
+    assert np.abs(extractor.get_features() - expected).max() < TOLERANCE
