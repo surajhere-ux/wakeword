@@ -15,6 +15,7 @@ Fixes carried over from the previous version:
 from __future__ import annotations
 
 import json
+import sys
 import time
 from pathlib import Path
 from typing import Optional
@@ -113,12 +114,24 @@ class WakeWordTrainer:
         val_set = MemmapDataset(self.data_dir / "X_val.npy", self.data_dir / "y_val.npy")
 
         batch_size = int(self.train_cfg["batch_size"])
-        workers = int(self.train_cfg.get("num_workers", 4)) if self.device.type == "cuda" else 0
+        workers = int(self.train_cfg.get("num_workers", 0)) if self.device.type == "cuda" else 0
+
+        # Worker processes crash the run on Windows: torch aborts with an
+        # unhandled C++ exception mid-training, taking every epoch with it.
+        # There is nothing to gain here anyway -- samples come from a local
+        # memory-mapped array and the GPU is the bottleneck -- so the default
+        # is in-process loading, and anyone who wants workers must opt in.
+        if sys.platform == "win32" and workers > 0:
+            logger.warning(
+                "num_workers=%d on Windows is unstable with memory-mapped data; "
+                "loading in-process instead", workers,
+            )
+            workers = 0
 
         common = {
             "batch_size": batch_size,
             "num_workers": workers,
-            "pin_memory": self.device.type == "cuda",
+            "pin_memory": self.device.type == "cuda" and workers > 0,
             "persistent_workers": workers > 0,
         }
         return (
@@ -148,7 +161,7 @@ class WakeWordTrainer:
 
     # ------------------------------------------------------------------
 
-    def train(self, ctx=None) -> dict:
+    def train(self, ctx=None, resume: bool = True) -> dict:
         train_loader, val_loader = self._loaders()
         y_train = train_loader.dataset.y
 
@@ -190,8 +203,29 @@ class WakeWordTrainer:
         }
 
         best_path = self.models_dir / "best_model.pt"
+        resume_path = self.models_dir / "checkpoint.pt"
+        start_epoch = 0
 
-        for epoch in range(epochs):
+        # A crash mid-run used to lose everything. Resume picks up from the
+        # last completed epoch instead.
+        if resume and resume_path.exists():
+            try:
+                state = torch.load(resume_path, map_location=self.device, weights_only=False)
+                model.load_state_dict(state["model"])
+                optimizer.load_state_dict(state["optimizer"])
+                scheduler.load_state_dict(state["scheduler"])
+                history = state["history"]
+                best_val = state["best_val"]
+                patience = state["patience"]
+                start_epoch = state["epoch"]
+                message = f"Resuming from epoch {start_epoch} (best val loss {best_val:.4f})"
+                logger.info(message)
+                if ctx:
+                    ctx.log(message)
+            except Exception as exc:
+                logger.warning("Could not resume from %s: %s", resume_path, exc)
+
+        for epoch in range(start_epoch, epochs):
             if ctx:
                 ctx.check_cancelled()
 
@@ -246,13 +280,25 @@ class WakeWordTrainer:
                     ctx.log(f"New best model at epoch {epoch + 1} (val loss {val_loss:.4f})")
             else:
                 patience += 1
-                if patience >= patience_limit:
-                    if ctx:
-                        ctx.log(f"Early stopping after {epoch + 1} epochs")
-                    break
+
+            torch.save({
+                "epoch": epoch + 1,
+                "model": model.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "scheduler": scheduler.state_dict(),
+                "history": history,
+                "best_val": best_val,
+                "patience": patience,
+            }, resume_path)
+
+            if patience >= patience_limit:
+                if ctx:
+                    ctx.log(f"Early stopping after {epoch + 1} epochs")
+                break
 
         model.load_state_dict(torch.load(best_path, map_location=self.device, weights_only=True))
         torch.save(model.state_dict(), self.models_dir / "final_model.pt")
+        resume_path.unlink(missing_ok=True)
 
         if ctx:
             ctx.progress(0.94, "evaluating", "Evaluating on the held-out test set")

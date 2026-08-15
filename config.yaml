@@ -85,7 +85,7 @@ training:
   # accidental 0.575 which crushed recall. 1.0 = balanced by class counts.
   pos_weight_scale: 1.0
   use_amp: true              # Mixed precision on CUDA
-  num_workers: 4
+  num_workers: 0            # >0 crashes torch on Windows with memory-mapped data
   target_neg_pos_ratio: 3.0  # Desired negative:positive balance after augmentation
 
 data_generation:
