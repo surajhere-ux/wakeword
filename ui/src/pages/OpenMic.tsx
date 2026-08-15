@@ -29,8 +29,29 @@ import {
   useToast,
 } from '@/components/ui'
 
-/** Seconds per stored clip. Long enough to contain a phrase, short enough to judge. */
-const SEGMENT_SECONDS = 6
+/**
+ * Seconds per stored clip.
+ *
+ * The model only ever sees a 1.5 s window, so a long segment has to be
+ * searched for the wake word before training. That works, but two things get
+ * easier the shorter the segment is: the search is more reliable, and a
+ * segment can only contribute one window, so two utterances in one segment
+ * means one of them is wasted.
+ *
+ * Sessions where you are *saying* the wake word therefore cut short. Sessions
+ * that are background throughout stay long, because every window of a negative
+ * is used regardless of where the boundaries fall.
+ */
+const SEGMENT_SECONDS = { positive: 3, negative: 6 }
+
+/**
+ * Overlap carried between segments, in seconds.
+ *
+ * Without it, a wake word spoken across a cut is chopped in half and lost from
+ * both segments. Cheap insurance: overlapping audio is not duplicate audio, so
+ * nothing is rejected by the content hash.
+ */
+const SEGMENT_OVERLAP_S = 1.0
 
 interface Preset {
   id: string
@@ -40,6 +61,8 @@ interface Preset {
   suggested: ClipLabel
   tags: string[]
   instruction: string
+  /** Whether you will be saying the wake word during this session. */
+  expectsWakeWord?: boolean
 }
 
 const PRESETS: Preset[] = [
@@ -58,6 +81,7 @@ const PRESETS: Preset[] = [
     name: 'Wake word over noise',
     description: 'Say it while something else is playing.',
     suggested: 'wake_word',
+    expectsWakeWord: true,
     tags: ['music', 'noisy'],
     instruction:
       'Keep the music on and say the wake word every few seconds, at different distances ' +
@@ -88,6 +112,7 @@ const PRESETS: Preset[] = [
     suggested: 'unreviewed',
     tags: [],
     instruction: 'Everything is saved unreviewed for you to sort out on the Review page.',
+    expectsWakeWord: true,
   },
 ]
 
@@ -190,11 +215,17 @@ export function OpenMicSession({
     recorder.current.start()
     setState('recording')
 
+    const segment = preset.expectsWakeWord
+      ? SEGMENT_SECONDS.positive
+      : SEGMENT_SECONDS.negative
+
     const startedAt = Date.now()
     timer.current = window.setInterval(() => {
       setElapsed((Date.now() - startedAt) / 1000)
-      if (recorder.current.captured >= SEGMENT_SECONDS) {
-        void uploadSegment(recorder.current.flush(), created.session_id)
+      if (recorder.current.captured >= segment) {
+        void uploadSegment(
+          recorder.current.flush(SEGMENT_OVERLAP_S), created.session_id,
+        )
       }
     }, 250)
   }
@@ -263,7 +294,8 @@ export function OpenMicSession({
             {formatClock(elapsed)}
           </div>
           <p className="mt-1 text-xs text-muted">
-            {segments} clip{segments === 1 ? '' : 's'} saved · one every {SEGMENT_SECONDS}s
+            {segments} clip{segments === 1 ? '' : 's'} saved · one every{' '}
+            {preset.expectsWakeWord ? SEGMENT_SECONDS.positive : SEGMENT_SECONDS.negative}s
           </p>
 
           <div className="mt-6">

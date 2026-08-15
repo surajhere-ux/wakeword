@@ -282,6 +282,46 @@ class ClipRepository:
             self._conn.commit()
             return {"reverted": len(entries), "label": last["old_label"]}
 
+    def set_window(
+        self,
+        clip_id: str,
+        offset_s: float,
+        score: Optional[float] = None,
+        source: str = "model",
+    ) -> bool:
+        """Record which 1.5 s of a clip the model should be trained on.
+
+        Cached rather than recomputed per build: locating a wake word costs a
+        forward pass per candidate offset, and where a word sits in a recording
+        does not change.
+        """
+        with self._lock:
+            cursor = self._conn.execute(
+                """
+                UPDATE clips
+                   SET window_offset_s=?, window_score=?, window_source=?
+                 WHERE clip_id=?
+                """,
+                (float(offset_s), score, source, clip_id),
+            )
+            self._conn.commit()
+        return cursor.rowcount > 0
+
+    def clear_windows(self, labels: Optional[Sequence[str]] = None) -> int:
+        """Forget located windows so they are recomputed by a better model."""
+        clause, params = "", []
+        if labels:
+            clause = f" WHERE label IN ({','.join('?' * len(labels))})"
+            params = list(labels)
+        with self._lock:
+            cursor = self._conn.execute(
+                "UPDATE clips SET window_offset_s=NULL, window_score=NULL, "
+                f"window_source=NULL{clause}",
+                params,
+            )
+            self._conn.commit()
+        return cursor.rowcount
+
     def delete_clip(self, clip_id: str, remove_file: bool = True) -> bool:
         with self._lock:
             row = self._conn.execute(
@@ -317,6 +357,7 @@ class ClipRepository:
         sources: Optional[Sequence[str]] = None,
         candidate_types: Optional[Sequence[str]] = None,
         sessions: Optional[Sequence[str]] = None,
+        window_sources: Optional[Sequence[str]] = None,
         tags: Optional[Sequence[str]] = None,
         wake_word: Optional[str] = None,
         source_pack: Optional[str] = None,
@@ -342,6 +383,7 @@ class ClipRepository:
         _in("source", sources)
         _in("candidate_type", candidate_types)
         _in("session_id", sessions)
+        _in("window_source", window_sources)
 
         if wake_word:
             where.append("wake_word = ?")
@@ -417,6 +459,13 @@ class ClipRepository:
                 )
             }
             total = self._conn.execute("SELECT COUNT(*) AS n FROM clips").fetchone()["n"]
+            # Positives where the model could not find the wake word, so the
+            # loudest part was used instead. A guess that turns out wrong
+            # trains "background is the wake word", so it is worth surfacing.
+            needs_window_check = self._conn.execute(
+                "SELECT COUNT(*) AS n FROM clips "
+                "WHERE label='wake_word' AND window_source='energy'"
+            ).fetchone()["n"]
             duration = self._conn.execute(
                 "SELECT COALESCE(SUM(duration_s), 0) AS s FROM clips"
             ).fetchone()["s"]
@@ -436,6 +485,7 @@ class ClipRepository:
             "negatives": negatives,
             "neg_pos_ratio": round(negatives / positives, 2) if positives else None,
             "unreviewed": by_label.get("unreviewed", 0),
+            "needs_window_check": needs_window_check,
             "total_duration_s": round(duration or 0.0, 1),
         }
 

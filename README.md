@@ -113,16 +113,59 @@ Every sitting at the microphone is a **session**, so a stretch of recording can
 be judged as one thing instead of sixty unrelated clips.
 
 **Open mic** is the mode that matters. It records continuously and cuts the
-stream into six-second clips, uploading each as it goes — so a session that
-ends with a closed laptop still keeps everything up to that point, and memory
-use stays flat however long you run it. Afterwards, one button labels the whole
-session.
+stream into clips, uploading each as it goes — so a session that ends with a
+closed laptop still keeps everything up to that point, and memory use stays
+flat however long you run it. Afterwards, one button labels the whole session.
+
+Segments are 6 s for background sessions and 3 s when you will be *saying* the
+wake word, with a 1 s overlap carried between them so a word spoken across a
+cut survives whole in the next segment. See [which 1.5
+seconds](#which-15-seconds) for why the length matters.
 
 That turns the most useful recording you can make into a two-step job: leave
 the mic open with music playing for ten minutes, then press *All of it is
 background*. Guided sessions, live auto-captures, and each imported pack are
 sessions too, so a friend's contribution stays identifiable and can be
 relabelled or discarded in one action.
+
+---
+
+## Which 1.5 seconds
+
+The model takes a fixed **1.5 s window**, and every real recording is longer
+than that — auto-captured clips are 3.5 s, open-mic segments are 3–6 s. So one
+part of each recording has to be chosen, and the choice is not cosmetic.
+
+Cropping to the start, which is what the builder used to do, is wrong twice
+over:
+
+- **A positive can be inverted.** If the wake word arrives after the first
+  1.5 s, the training sample contains no wake word — and the model is taught
+  that ordinary room noise *is* the wake word. Measured on the 290 recorded
+  positives here, 49 of them (17%) had the word outside the opening crop.
+- **Most negative audio was discarded.** Recorded negatives have a median
+  duration of 3.5 s, so roughly 57% of the most valuable material there is —
+  real audio from the actual room — was never used.
+
+Both are handled by label, in `data_generator/windowing.py`:
+
+| Label | Windows | Why |
+|---|---|---|
+| `hard_negative`, `background` | **every** window across the clip, 50% overlapping | nothing in it is the wake word, so every window is a valid negative. Turned 710 clips into 2,845 windows |
+| `wake_word` | **one**, positioned on the word | the rest of the clip is not the wake word |
+
+Positioning uses the **current detector**, not voice activity detection. VAD is
+the obvious tool and the wrong one here: it keys on speech-like energy, so over
+music it marks the music, and in a clip with several utterances it cannot say
+which one is the wake word. The detector can — and where it has no opinion
+(peak below 0.30) it falls back to the loudest region and **records that it
+guessed**, so the Review page can surface those clips instead of hiding a bad
+crop inside a training run. With no model at all — a brand-new wake word — every
+clip uses the energy fallback, and re-running the build after the first
+training round improves them.
+
+Offsets are cached on the clip, shown on the waveform in Review, and draggable
+if the model got one wrong.
 
 ---
 

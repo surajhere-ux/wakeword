@@ -161,14 +161,24 @@ export class AudioRecorder {
    * This is what makes open-mic sessions possible: the mic stays open for
    * minutes while the page hands the server one reviewable clip at a time,
    * instead of accumulating one enormous buffer that is lost if the tab dies.
+   *
+   * `overlapSeconds` carries the tail of this segment into the next one, so a
+   * word spoken across a cut survives whole in the following segment instead
+   * of being chopped in half and lost from both.
    */
-  flush(): Blob {
-    return this.drain()
+  flush(overlapSeconds = 0): Blob {
+    return this.drain(overlapSeconds)
   }
 
-  private drain(): Blob {
+  private drain(overlapSeconds = 0): Blob {
     const captured = concat(this.chunks)
-    this.chunks = []
+
+    const overlap = Math.min(
+      Math.round(overlapSeconds * this.sampleRate),
+      captured.length,
+    )
+    this.chunks = overlap > 0 ? [captured.slice(captured.length - overlap)] : []
+
     const resampled = resample(captured, this.sampleRate, TARGET_SAMPLE_RATE)
     return encodeWav(resampled, TARGET_SAMPLE_RATE)
   }

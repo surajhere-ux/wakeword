@@ -87,7 +87,11 @@ export interface LiveStatus {
     noise_floor_dbfs: number
     min_rms_dbfs: number
   }
+  /** Percent of one core, so it can exceed 100 on a multi-core machine. */
   cpu_percent?: number | null
+  /** The same figure as a share of the whole machine. */
+  cpu_percent_machine?: number | null
+  cpu_cores?: number
   provider_fallback?: {
     requested: string
     active: string
@@ -117,6 +121,10 @@ export interface Clip {
   score_trace: number[]
   duration_s: number | null
   rms_dbfs: number | null
+  /** Which 1.5 s of this recording the model is trained on. */
+  window_offset_s: number | null
+  window_score: number | null
+  window_source: 'model' | 'energy' | 'short' | 'manual' | null
   label: ClipLabel
   tags: string[]
   label_source: string | null
@@ -141,6 +149,7 @@ export interface ClipStats {
   negatives: number
   neg_pos_ratio: number | null
   unreviewed: number
+  needs_window_check?: number
   total_duration_s: number
   contributors_detail?: ContributorRow[]
   packs?: unknown[]
@@ -253,6 +262,8 @@ export interface RealWorldEval {
   recommended_threshold: number
   recall_at_recommended: number | null
   false_accepts_per_hour: number | null
+  /** False when no threshold got under one false trigger per hour. */
+  meets_target?: boolean
   background_clips: number
   positive_clips: number
   background_hours: number
@@ -369,10 +380,16 @@ export const api = {
       post<{ updated: number }>('/api/data/clips/bulk-label', { clip_ids: clipIds, label, tags }),
     undo: () => post<{ reverted: number; label?: string }>('/api/data/undo'),
     remove: (clipId: string) => del<{ ok: boolean }>(`/api/data/clips/${clipId}`),
+    setWindow: (clipId: string, offsetS: number) =>
+      post<{ ok: boolean; offset_s: number }>(`/api/data/clips/${clipId}/window`, {
+        offset_s: offsetS,
+      }),
     waveform: (clipId: string) =>
       get<{ peaks: number[]; duration_s: number }>(`/api/data/waveform/${clipId}`),
     audioUrl: (clipId: string) => `/api/data/audio/${clipId}`,
     backfill: () => post<Job>('/api/data/maintenance/backfill'),
+    relocate: (onlyGuessed = true) =>
+      post<Job>('/api/data/maintenance/relocate', { only_guessed: onlyGuessed }),
     prune: () => post<{ removed: number }>('/api/data/maintenance/prune'),
   },
 

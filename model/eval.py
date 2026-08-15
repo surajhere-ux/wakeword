@@ -264,7 +264,17 @@ def evaluate_model(model_path: str, repo: ClipRepository, config_path: str = "co
     # Best operating point: highest recall among thresholds that keep false
     # accepts under one per hour.
     usable = [r for r in rows if (r["false_accepts_per_hour"] or 0) <= 1.0]
-    best = max(usable or rows, key=lambda r: (r["recall"] or 0))
+    if usable:
+        best = max(usable, key=lambda r: (r["recall"] or 0))
+    else:
+        # No threshold is quiet enough. Recommending the highest recall here
+        # would hand back the *most* trigger-happy setting for a model that
+        # already fires too much -- so recommend the quietest one instead,
+        # breaking ties on recall.
+        best = min(
+            rows,
+            key=lambda r: ((r["false_accepts_per_hour"] or 0), -(r["recall"] or 0)),
+        )
 
     result = {
         "model": model_path,
@@ -272,6 +282,7 @@ def evaluate_model(model_path: str, repo: ClipRepository, config_path: str = "co
         "recommended_threshold": best["threshold"],
         "recall_at_recommended": best["recall"],
         "false_accepts_per_hour": best["false_accepts_per_hour"],
+        "meets_target": bool(usable),
         "background_clips": len(background),
         "positive_clips": len(positives),
         "background_hours": best["background_hours"],

@@ -336,6 +336,34 @@ def create_collector_app(wake_word: str = "pepper", contributor: str = "") -> Fl
     return app
 
 
+def _selftest() -> None:
+    """Prove a built executable actually runs on this machine.
+
+    A one-file build unpacks its libraries into a temp folder at every launch,
+    and that unpacking can fail -- a half-written exe, or antivirus holding a
+    DLL mid-scan, produces "decompression resulted in return code -1" and the
+    program dies before any of this code runs. The build step calls this so a
+    broken bundle is caught here instead of on the machine you sent it to.
+    """
+    # Imports only: building the app would create a database next to the
+    # executable, and the recordings folder there belongs to the person using
+    # it, not to a test.
+    import numpy  # noqa: F401  -- the bundled native libraries
+    import soundfile  # noqa: F401
+    from data_store import ClipRepository  # noqa: F401
+    from sharing.packager import export_pack  # noqa: F401
+
+    dist = _base_dir() / "dashboard" / "static" / "dist"
+    if not (dist / "index.html").exists():
+        raise SystemExit(f"FAILED: the web interface is missing from the bundle ({dist})")
+
+    assets = list((dist / "assets").glob("*.js")) if (dist / "assets").is_dir() else []
+    if not assets:
+        raise SystemExit("FAILED: the web interface has no scripts in the bundle")
+
+    print(f"OK: interface and libraries unpacked ({len(assets)} scripts)")
+
+
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(
         description="Pepper collector — record wake word data for a friend"
@@ -346,7 +374,13 @@ def main(argv=None) -> None:
     parser.add_argument("--no-https", action="store_true",
                         help="Serve plain HTTP (phone microphones will not work)")
     parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--selftest", action="store_true",
+                        help="Check the bundle unpacked correctly and exit")
     args = parser.parse_args(argv)
+
+    if args.selftest:
+        _selftest()
+        return
 
     bundled = _base_dir() / "collector_config.json"
     settings = {}

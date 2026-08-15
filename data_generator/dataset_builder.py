@@ -49,6 +49,10 @@ class Source:
     augmentations: int = 0
     kind: str = "npy"           # npy | wav | synthetic
     audio: Optional[np.ndarray] = field(default=None, repr=False)
+    #: Where this source's window starts, in samples. Real recordings are all
+    #: longer than one window; taking the first 1.5 s of a positive whose word
+    #: arrives late produces a positive containing no wake word.
+    offset: int = 0
 
     @property
     def count(self) -> int:
@@ -80,6 +84,9 @@ class DatasetBuilder:
 
         self.aug_per_sample = int(gen_cfg["augmentations_per_sample"])
         self.noise_only_count = int(bg_cfg.get("noise_only_negatives", 0))
+        # A long negative recording is tiled into windows rather than cropped.
+        # Capped so one ten-minute session cannot drown out everything else.
+        self.max_negative_windows = int(gen_cfg.get("max_negative_windows", 8))
 
         configured = gen_cfg.get("workers", "auto")
         if configured == "auto":
@@ -121,10 +128,22 @@ class DatasetBuilder:
         return self.balance(sources, ctx)
 
     def _collect_repository_sources(self, ctx=None) -> list[Source]:
-        """Real recordings, grouped by contributor so no speaker spans splits."""
+        """Real recordings, grouped by contributor so no speaker spans splits.
+
+        Every recording is longer than the model's 1.5 s window, so each one
+        has to be cropped somewhere. Where depends on the label, and getting it
+        wrong on a positive inverts its meaning -- see
+        :mod:`data_generator.windowing`.
+        """
+        from data_generator.windowing import negative_windows
+
         clips = self.repo.training_clips(wake_word=self.config["wake_word"]["phrase"])
+        self._locate_positives([c for c in clips if c["label"] == "wake_word"], ctx)
+
         sources: list[Source] = []
         counts = {"wake_word": 0, "hard_negative": 0, "background": 0}
+        negative_windows_made = 0
+        guessed = 0
 
         for clip in clips:
             path = self.repo.resolve_path(clip["audio_path"])
@@ -133,6 +152,7 @@ class DatasetBuilder:
 
             label = clip["target"]
             counts[clip["label"]] = counts.get(clip["label"], 0) + 1
+            group = f"live_{clip.get('contributor') or 'me'}"
 
             # Real recordings are scarce next to tens of thousands of synthetic
             # samples, so they carry more weight and get augmented harder. They
@@ -144,8 +164,39 @@ class DatasetBuilder:
             else:
                 weight = 2.0
 
-            group = f"live_{clip.get('contributor') or 'me'}"
-            sources.append(Source(path, label, group, weight=weight, kind="wav"))
+            if label == 1:
+                # One window, on the word.
+                offset = int(round((clip.get("window_offset_s") or 0.0) * self.sr))
+                if clip.get("window_source") == "energy":
+                    guessed += 1
+                sources.append(
+                    Source(path, label, group, weight=weight, kind="wav", offset=offset)
+                )
+                continue
+
+            # Nothing in a negative is the wake word, so every window across it
+            # is a valid negative. Recorded negatives have a median duration of
+            # 3.5 s against a 1.5 s window, so truncating threw away more than
+            # half of the most valuable audio there is: the actual room.
+            # duration_s is null on clips recorded before it was stored; the
+            # header is cheap and being wrong here silently costs windows.
+            n_audio = int(round((clip.get("duration_s") or 0.0) * self.sr))
+            if n_audio <= 0:
+                try:
+                    n_audio = sf.info(str(path)).frames
+                except Exception:
+                    n_audio = self.n_samples
+            offsets = negative_windows(
+                n_audio, self.n_samples, max_windows=self.max_negative_windows
+            )
+            # Split the weight, or one long clip would outweigh a dozen short
+            # ones purely for being long.
+            share = weight / len(offsets)
+            for offset in offsets:
+                sources.append(
+                    Source(path, label, group, weight=share, kind="wav", offset=offset)
+                )
+            negative_windows_made += len(offsets)
 
         if ctx:
             ctx.log(
@@ -153,7 +204,62 @@ class DatasetBuilder:
                 f"hard_negative: {counts['hard_negative']}, "
                 f"background: {counts['background']}"
             )
+            negatives = counts["hard_negative"] + counts["background"]
+            if negatives:
+                ctx.log(
+                    f"{negative_windows_made} windows from {negatives} negative "
+                    f"clips ({negative_windows_made / negatives:.1f}x more real "
+                    f"negative audio than cropping to the first 1.5s)"
+                )
+            if guessed:
+                ctx.log(
+                    f"{guessed} wake-word clips could not be located by the model "
+                    f"— the loudest part was used instead. Check them in Review "
+                    f"data (filter: needs checking) if results look off."
+                )
         return sources
+
+    def _locate_positives(self, clips: list[dict], ctx=None) -> None:
+        """Find the wake word inside each positive clip, once, and cache it."""
+        from data_generator.windowing import WakeWordLocator
+
+        pending = [c for c in clips if c.get("window_offset_s") is None]
+        if not pending:
+            return
+
+        model_path = Path(self.config["paths"]["models_dir"]) / "wake_word.onnx"
+        locator = WakeWordLocator(model_path, self.frontend.spec, self.sr)
+
+        if ctx:
+            if locator.available:
+                ctx.log(
+                    f"Locating the wake word inside {len(pending)} recordings "
+                    f"using the current model"
+                )
+            else:
+                ctx.log(
+                    f"No model to locate the wake word with "
+                    f"({locator.unavailable_reason}); using the loudest part of "
+                    f"each clip. Rebuild after the first training run to improve it."
+                )
+
+        result = locator.locate_clips(self.repo, pending, ctx)
+        # Refresh the cached values we just wrote.
+        for clip in clips:
+            if clip.get("window_offset_s") is None:
+                stored = self.repo.get_clip(clip["clip_id"])
+                if stored:
+                    clip.update({
+                        "window_offset_s": stored["window_offset_s"],
+                        "window_source": stored["window_source"],
+                        "window_score": stored["window_score"],
+                    })
+
+        if ctx:
+            ctx.log(
+                f"Located: {result['model']} by model, {result['energy']} by "
+                f"loudness, {result['short']} too short to need it"
+            )
 
     # ------------------------------------------------------------------
     # Class balance
@@ -276,24 +382,40 @@ class DatasetBuilder:
         return splits
 
     def _holdout_live(self, splits: dict[str, list[Source]], seed: int) -> dict:
+        """Hold out real recordings for evaluation, **by file**.
+
+        Selecting individual sources would split one recording across train and
+        test now that a long negative contributes several overlapping windows.
+        Half a window of the same audio on both sides of the split is leakage,
+        and it makes the test score look better than the detector is.
+        """
         live = [s for s in splits["train"] if s.group.startswith("live_")]
         if len(live) < 40:
             return splits
 
-        rng = np.random.default_rng(seed + 1)
-        idx = rng.permutation(len(live))
-        n_test = max(10, int(len(live) * 0.12))
-        n_val = max(10, int(len(live) * 0.12))
+        by_file: dict[str, list[Source]] = {}
+        for source in live:
+            by_file.setdefault(str(source.path), []).append(source)
 
-        move_test = {id(live[i]) for i in idx[:n_test]}
-        move_val = {id(live[i]) for i in idx[n_test:n_test + n_val]}
+        files = sorted(by_file)
+        if len(files) < 20:
+            return splits
+
+        rng = np.random.default_rng(seed + 1)
+        order = rng.permutation(len(files))
+        n_test = max(5, int(len(files) * 0.12))
+        n_val = max(5, int(len(files) * 0.12))
+
+        test_files = {files[i] for i in order[:n_test]}
+        val_files = {files[i] for i in order[n_test:n_test + n_val]}
 
         keep = []
         for source in splits["train"]:
-            if id(source) in move_test:
+            path = str(source.path)
+            if source.group.startswith("live_") and path in test_files:
                 source.augmentations = 0  # evaluate on the real clip only
                 splits["test"].append(source)
-            elif id(source) in move_val:
+            elif source.group.startswith("live_") and path in val_files:
                 source.augmentations = 0
                 splits["val"].append(source)
             else:
@@ -321,7 +443,10 @@ class DatasetBuilder:
             logger.warning("Could not read %s: %s", source.path, exc)
             return None
 
-        return pad_or_trim(np.asarray(audio, dtype=np.float32), self.n_samples)
+        audio = np.asarray(audio, dtype=np.float32).reshape(-1)
+        if source.offset:
+            audio = audio[source.offset:]
+        return pad_or_trim(audio, self.n_samples)
 
     def _render(self, source: Source) -> Optional[np.ndarray]:
         """Every variant of one source, as ``(n, frames, mels, 1)`` features."""

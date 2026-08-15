@@ -54,9 +54,11 @@ try:
     import psutil
 
     _PROCESS = psutil.Process()
+    _CORES = psutil.cpu_count(logical=True) or 1
 except Exception:  # pragma: no cover - psutil is optional
     psutil = None
     _PROCESS = None
+    _CORES = 1
 
 
 class WakeWordDetector:
@@ -567,12 +569,17 @@ class WakeWordDetector:
     # -- status ------------------------------------------------------------
 
     def get_status(self) -> dict:
-        cpu = None
+        # psutil reports percent of *one* core, so on a 16-core machine it can
+        # legitimately read 400. Shown on its own that looks like the detector
+        # is eating the computer, so the share of the whole machine goes out
+        # alongside it and is what the interface leads with.
+        cpu = cpu_machine = None
         if _PROCESS is not None:
             try:
                 cpu = round(_PROCESS.cpu_percent(interval=None), 1)
+                cpu_machine = round(cpu / _CORES, 1)
             except Exception:
-                cpu = None
+                cpu = cpu_machine = None
 
         return {
             "is_running": self._running,
@@ -596,6 +603,8 @@ class WakeWordDetector:
             "capture": self.capture.stats if self.capture else None,
             "vad": self.gate.status(),
             "cpu_percent": cpu,
+            "cpu_percent_machine": cpu_machine,
+            "cpu_cores": _CORES,
             "detections": self.events.stats,
             "recent_detections": self.events.recent_detections[-10:],
         }

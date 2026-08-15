@@ -1,23 +1,23 @@
 {
-  "auc": 0.9885,
-  "threshold": 0.9488,
-  "accuracy": 0.95013,
-  "precision": 0.9235,
-  "recall": 0.91807,
-  "f1": 0.92078,
-  "false_positive_rate": 0.03508,
+  "auc": 0.99339,
+  "threshold": 0.9487,
+  "accuracy": 0.96484,
+  "precision": 0.94616,
+  "recall": 0.93703,
+  "f1": 0.94157,
+  "false_positive_rate": 0.02311,
   "fpr_target_met": false,
   "confusion_matrix": [
     [
-      4978,
-      181
+      5369,
+      127
     ],
     [
-      195,
-      2185
+      150,
+      2232
     ]
   ],
-  "test_samples": 7539,
+  "test_samples": 7878,
   "frontend": {
     "version": 2,
     "sample_rate": 16000,

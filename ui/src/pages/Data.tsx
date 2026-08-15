@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, type Clip, type ClipLabel, type ClipStats, type RecordingSession } from '@/lib/api'
 import { clsx, duration, LABEL_STYLES, relativeTime, REVIEW_LABELS } from '@/lib/format'
 import { SessionList } from '@/pages/OpenMic'
-import { Waveform } from '@/components/viz'
+import { Waveform, type WindowMarker } from '@/components/viz'
 import {
   Badge,
   Button,
@@ -21,6 +21,9 @@ type Mode = 'review' | 'browse' | 'sessions'
 
 const PAGE_SIZE = 40
 
+/** The model's input window. Everything outside it is not trained on. */
+const WINDOW_SECONDS = 1.51
+
 /** `#/data?session=<id>` deep-links straight into one recording session. */
 function sessionFromHash(): string {
   const query = window.location.hash.split('?')[1]
@@ -36,6 +39,7 @@ export function DataPage({ collectorMode = false }: { collectorMode?: boolean })
   const [filterContributor, setFilterContributor] = useState<string>('')
   const [filterTag, setFilterTag] = useState<string>('')
   const [filterSession, setFilterSession] = useState<string>(sessionFromHash)
+  const [filterWindowSource, setFilterWindowSource] = useState<string>('')
   const [search, setSearch] = useState('')
   const [sessions, setSessions] = useState<RecordingSession[]>([])
 
@@ -57,6 +61,7 @@ export function DataPage({ collectorMode = false }: { collectorMode?: boolean })
         contributors: filterContributor || undefined,
         tags: filterTag || undefined,
         sessions: filterSession || undefined,
+        window_sources: filterWindowSource || undefined,
         search: search || undefined,
         limit: PAGE_SIZE,
         offset: 0,
@@ -70,7 +75,8 @@ export function DataPage({ collectorMode = false }: { collectorMode?: boolean })
     } finally {
       setLoading(false)
     }
-  }, [mode, filterLabels, filterContributor, filterTag, filterSession, search, notify])
+  }, [mode, filterLabels, filterContributor, filterTag, filterSession,
+      filterWindowSource, search, notify])
 
   useEffect(() => {
     loadStats()
@@ -116,6 +122,46 @@ export function DataPage({ collectorMode = false }: { collectorMode?: boolean })
   return (
     <div className="space-y-4">
       {stats && <StatsRow stats={stats} />}
+
+      {!!stats?.needs_window_check && (
+        <Callout
+          tone="warn"
+          title={`${stats.needs_window_check} wake-word clip${stats.needs_window_check === 1 ? '' : 's'} could not be located`}
+          action={
+            <div className="flex gap-2">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  setFilterWindowSource('energy')
+                  setFilterLabels('wake_word')
+                  setFilterSession('')
+                  setMode('browse')
+                }}
+              >
+                Show them
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={async () => {
+                  await api.data.relocate()
+                  notify('Looking again with the current model')
+                }}
+              >
+                Try again
+              </Button>
+            </div>
+          }
+        >
+          Your recordings are several seconds long, but the model trains on a 1.5-second window,
+          so the wake word has to be found inside each one. In these it could not be found, so
+          the loudest moment was used instead. Play them: if a clip has no wake word in it, that
+          window is teaching the model that ordinary noise counts as one — relabel the clip, or
+          drag its window onto the right moment. <strong>Try again</strong> re-checks them with
+          the model you have now, which is worth doing after training.
+        </Callout>
+      )}
 
       {stats && stats.neg_pos_ratio != null && stats.neg_pos_ratio < 1.5 && (
         <Callout tone="warn" title="Not enough negatives">
@@ -186,12 +232,20 @@ export function DataPage({ collectorMode = false }: { collectorMode?: boolean })
           selected={selected}
           setSelected={setSelected}
           sessions={sessions}
-          filters={{ filterLabels, filterContributor, filterTag, filterSession, search }}
+          filters={{
+            filterLabels,
+            filterContributor,
+            filterTag,
+            filterSession,
+            filterWindowSource,
+            search,
+          }}
           setFilters={{
             setFilterLabels,
             setFilterContributor,
             setFilterTag,
             setFilterSession,
+            setFilterWindowSource,
             setSearch,
           }}
           onLabel={applyLabel}
@@ -425,6 +479,7 @@ function BrowseMode({
     filterContributor: string
     filterTag: string
     filterSession: string
+    filterWindowSource: string
     search: string
   }
   setFilters: {
@@ -432,6 +487,7 @@ function BrowseMode({
     setFilterContributor: (value: string) => void
     setFilterTag: (value: string) => void
     setFilterSession: (value: string) => void
+    setFilterWindowSource: (value: string) => void
     setSearch: (value: string) => void
   }
   onLabel: (clip: Clip, label: ClipLabel, advance?: boolean) => void
@@ -448,7 +504,7 @@ function BrowseMode({
   return (
     <div className="space-y-3">
       <Card padded={false}>
-        <div className="grid gap-2 p-3 sm:grid-cols-2 lg:grid-cols-5">
+        <div className="grid gap-2 p-3 sm:grid-cols-2 lg:grid-cols-3">
           <Select
             value={filters.filterLabels}
             onChange={(event) => setFilters.setFilterLabels(event.target.value)}
@@ -497,6 +553,16 @@ function BrowseMode({
                 {session.name} ({session.clip_count})
               </option>
             ))}
+          </Select>
+
+          <Select
+            value={filters.filterWindowSource}
+            onChange={(event) => setFilters.setFilterWindowSource(event.target.value)}
+          >
+            <option value="">Any window</option>
+            <option value="model">Wake word found</option>
+            <option value="energy">Needs checking</option>
+            <option value="manual">Set by hand</option>
           </Select>
 
           <Input
@@ -668,6 +734,8 @@ function ClipPlayer({
   const [peaks, setPeaks] = useState<number[]>([])
   const [progress, setProgress] = useState(0)
   const [playing, setPlaying] = useState(false)
+  const [clipSeconds, setClipSeconds] = useState(0)
+  const [offset, setOffset] = useState(clip.window_offset_s ?? 0)
   const internalRef = useRef<HTMLAudioElement>(null)
   const audio = audioRef ?? internalRef
 
@@ -675,16 +743,36 @@ function ClipPlayer({
     let cancelled = false
     setPeaks([])
     setProgress(0)
+    setOffset(clip.window_offset_s ?? 0)
     api.data
       .waveform(clip.clip_id)
       .then((result) => {
-        if (!cancelled) setPeaks(result.peaks)
+        if (cancelled) return
+        setPeaks(result.peaks)
+        setClipSeconds(result.duration_s)
       })
       .catch(() => undefined)
     return () => {
       cancelled = true
     }
-  }, [clip.clip_id])
+  }, [clip.clip_id, clip.window_offset_s])
+
+  // Only positives need a window: for a negative every part of the clip is a
+  // valid negative, so all of it is used and there is nothing to choose.
+  // Gated on the clip having actually been located, so the collector -- which
+  // has no model and never locates anything -- shows no control at all rather
+  // than a slider claiming the wake word could not be found.
+  const showWindow =
+    clip.label === 'wake_word' &&
+    clipSeconds > WINDOW_SECONDS &&
+    clip.window_source != null
+  const marker: WindowMarker | null = showWindow
+    ? {
+        start: Math.min(offset / clipSeconds, 1),
+        width: WINDOW_SECONDS / clipSeconds,
+        confident: clip.window_source === 'model' || clip.window_source === 'manual',
+      }
+    : null
 
   useEffect(() => {
     if (autoPlay && audio.current) {
@@ -724,11 +812,33 @@ function ClipPlayer({
           peaks={peaks}
           progress={progress}
           height={compact ? 28 : 48}
+          window={marker}
           onSeek={(fraction) => {
             const element = audio.current
             if (element?.duration) element.currentTime = fraction * element.duration
           }}
         />
+        {showWindow && !compact && (
+          <div className="mt-1 flex items-center gap-2 text-[11px] text-muted">
+            <span className={clip.window_source === 'energy' ? 'text-amber-500' : ''}>
+              {clip.window_source === 'energy'
+                ? 'Could not find the wake word — using the loudest part'
+                : `Trained on ${offset.toFixed(1)}–${(offset + WINDOW_SECONDS).toFixed(1)}s`}
+            </span>
+            <input
+              type="range"
+              min={0}
+              max={Math.max(0, clipSeconds - WINDOW_SECONDS)}
+              step={0.05}
+              value={offset}
+              onChange={(event) => setOffset(Number(event.target.value))}
+              onMouseUp={() => void api.data.setWindow(clip.clip_id, offset)}
+              onTouchEnd={() => void api.data.setWindow(clip.clip_id, offset)}
+              className="h-1 flex-1 accent-[var(--color-accent-500)]"
+              aria-label="Move the part of this clip used for training"
+            />
+          </div>
+        )}
       </div>
 
       <audio

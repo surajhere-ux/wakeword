@@ -42,7 +42,11 @@ export function ScoreGauge({
   // Three-quarter arc, leaving a gap at the bottom.
   const arc = 0.75
   const offset = circumference * (1 - fraction * arc)
-  const thresholdAngle = -225 + threshold * arc * 360
+  // The tick is drawn pointing straight down and then rotated clockwise, while
+  // the arc starts at the bottom-left (45 degrees round from down) and sweeps
+  // 270 degrees. Getting this wrong parks the tick in the gap at the bottom
+  // instead of on the ring, which is what it did before.
+  const thresholdAngle = 45 + threshold * arc * 360
 
   return (
     <div className="relative mx-auto" style={{ width: size, height: size }}>
@@ -328,16 +332,33 @@ export function LevelMeter({
 // Waveform
 // ---------------------------------------------------------------------------
 
+export interface WindowMarker {
+  /** Start of the region, as a fraction of the clip. */
+  start: number
+  /** Width of the region, as a fraction of the clip. */
+  width: number
+  /** Dimmed when the position was guessed rather than found. */
+  confident: boolean
+}
+
 export function Waveform({
   peaks,
   progress = 0,
   height = 40,
   onSeek,
+  window,
 }: {
   peaks: number[]
   progress?: number
   height?: number
   onSeek?: (fraction: number) => void
+  /**
+   * The slice the model is actually trained on. A recording is always longer
+   * than the model's window, so showing which part is used is the difference
+   * between "this clip is labelled wake_word" and "the wake word is in the
+   * part that gets used".
+   */
+  window?: WindowMarker | null
 }) {
   const ref = useRef<HTMLCanvasElement>(null)
 
@@ -351,16 +372,39 @@ export function Waveform({
     context.clearRect(0, 0, width, height)
     if (!peaks.length) return
 
+    // Everything outside the training window is drawn faint, so what the model
+    // sees is obvious at a glance.
+    if (window) {
+      const x = window.start * width
+      const w = Math.max(2, window.width * width)
+      context.fillStyle = window.confident
+        ? 'rgba(52, 211, 153, 0.13)'
+        : 'rgba(245, 158, 11, 0.15)'
+      context.fillRect(x, 0, w, height)
+      context.strokeStyle = window.confident
+        ? 'rgba(52, 211, 153, 0.6)'
+        : 'rgba(245, 158, 11, 0.7)'
+      context.lineWidth = 1
+      context.setLineDash(window.confident ? [] : [3, 3])
+      context.strokeRect(x + 0.5, 0.5, w - 1, height - 1)
+      context.setLineDash([])
+    }
+
     const barWidth = width / peaks.length
     const middle = height / 2
 
     peaks.forEach((peak, index) => {
-      const played = index / peaks.length <= progress
+      const fraction = index / peaks.length
+      const inside =
+        !window || (fraction >= window.start && fraction < window.start + window.width)
+      const played = fraction <= progress
+      context.globalAlpha = inside ? 1 : 0.32
       context.fillStyle = played ? 'var(--color-accent-500)' : 'var(--border-strong)'
       const barHeight = Math.max(1.5, peak * (height - 4))
       context.fillRect(index * barWidth, middle - barHeight / 2, Math.max(1, barWidth - 1), barHeight)
     })
-  }, [peaks, progress, height])
+    context.globalAlpha = 1
+  }, [peaks, progress, height, window])
 
   return (
     <canvas

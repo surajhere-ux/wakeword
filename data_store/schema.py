@@ -21,7 +21,7 @@ from utils.logger import get_logger
 
 logger = get_logger("data_store.schema")
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 # ---------------------------------------------------------------------------
 # Label vocabulary
@@ -145,6 +145,13 @@ CREATE TABLE IF NOT EXISTS clips (
     duration_s          REAL,
     sample_rate         INTEGER,
     rms_dbfs            REAL,
+
+    -- Which 1.5 s of the recording the model is trained on. Real clips are
+    -- all longer than the window, and cropping to the start silently turns a
+    -- positive whose word arrives late into a positive with no wake word in it.
+    window_offset_s     REAL,
+    window_score        REAL,               -- model confidence at that offset
+    window_source       TEXT,               -- model|energy|short|manual
 
     label               TEXT NOT NULL DEFAULT 'unreviewed',
     tags                TEXT NOT NULL DEFAULT '[]',   -- JSON array
@@ -282,6 +289,16 @@ def ensure_schema(db_path: str | Path, wake_word: str = "pepper") -> dict:
             # Already v2 or later -- make sure the table exists (fresh file edge case).
             conn.execute(_CLIPS_DDL)
 
+        if version and version < 4:
+            # v4 adds the training-window columns. Nothing to backfill: an
+            # absent offset means "not located yet", and the dataset build
+            # fills them in on demand.
+            _add_columns(conn, "clips", {
+                "window_offset_s": "REAL",
+                "window_score": "REAL",
+                "window_source": "TEXT",
+            })
+
         if version and version < 3:
             # v3 only adds the sessions table (created above). Clips recorded
             # before it existed still carry a session_id, so adopt those rather
@@ -384,6 +401,20 @@ def _migrate_v1_to_v2(conn: sqlite3.Connection, wake_word: str) -> int:
     conn.commit()
     logger.info("Migrated %d clips. New label distribution: %s", migrated, counts)
     return migrated
+
+
+def _add_columns(conn: sqlite3.Connection, table: str, columns: dict[str, str]) -> list[str]:
+    """Add missing columns to an existing table. Idempotent."""
+    existing = _table_columns(conn, table)
+    added = []
+    for name, definition in columns.items():
+        if name in existing:
+            continue
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+        added.append(name)
+    if added:
+        logger.info("Added columns to %s: %s", table, ", ".join(added))
+    return added
 
 
 def _adopt_existing_sessions(conn: sqlite3.Connection, wake_word: str) -> int:

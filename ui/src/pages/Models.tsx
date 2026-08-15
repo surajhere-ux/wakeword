@@ -332,13 +332,25 @@ function SweepChart({ evaluation }: { evaluation: RealWorldEval }) {
     falseAccepts: row.false_accepts_per_hour ?? 0,
   }))
 
+  // `meets_target` is false when nothing got under one false trigger an hour.
+  // The recommendation is then the quietest setting available, not a good one,
+  // and saying so matters more than showing a green tile.
+  const met = evaluation.meets_target !== false
+
   return (
     <div className="mt-2">
+      {!met && (
+        <p className="mb-3 text-[11px] leading-relaxed text-amber-500">
+          No setting on this model gets under one false trigger an hour. The
+          recommendation below is simply its quietest — it needs more of the audio
+          it fires on wrongly, recorded and labelled as background.
+        </p>
+      )}
       <div className="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
         <StatTile
           label="Best threshold"
           value={evaluation.recommended_threshold.toFixed(2)}
-          tone="good"
+          tone={met ? 'good' : 'warn'}
         />
         <StatTile label="Hears you" value={percent(evaluation.recall_at_recommended, 0)} />
         <StatTile

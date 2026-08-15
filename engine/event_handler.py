@@ -81,9 +81,18 @@ class EventHandler:
         return event
 
     def mark_false_positive(self) -> dict:
-        """Mark the most recent detection as a false accept."""
-        if self._detection_log and not self._detection_log[-1].marked_false_positive:
-            self._detection_log[-1].marked_false_positive = True
+        """Mark the most recent detection as a false accept.
+
+        Counted only when there is an unmarked detection to attribute it to.
+        Incrementing unconditionally meant a second click on "Wrong trigger",
+        or a click with nothing detected yet, inflated the count -- and the
+        session panel could end up reporting more wrong triggers than
+        triggers.
+        """
+        if not self._detection_log or self._detection_log[-1].marked_false_positive:
+            return self.stats
+
+        self._detection_log[-1].marked_false_positive = True
         self._false_positives += 1
         logger.info("Marked false positive (total: %d)", self._false_positives)
         return self.stats

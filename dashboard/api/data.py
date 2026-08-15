@@ -48,6 +48,7 @@ def clips():
         sessions=_csv("sessions"),
         tags=_csv("tags"),
         source_pack=request.args.get("pack"),
+        window_sources=_csv("window_sources"),
         min_score=request.args.get("min_score", type=float),
         max_score=request.args.get("max_score", type=float),
         search=request.args.get("search"),
@@ -76,6 +77,28 @@ def label_clip(clip_id: str):
         clip_id, label, body.get("tags"), notes=body.get("notes")
     )
     return (jsonify({"ok": True}), 200) if ok else (jsonify({"error": "not found"}), 404)
+
+
+@bp.post("/clips/<clip_id>/window")
+def set_window(clip_id: str):
+    """Move the 1.5 s the model is trained on within this clip.
+
+    Only positives need this: a wake word that arrives late in the recording
+    would otherwise be cropped out, and the clip would train as a positive
+    containing no wake word.
+    """
+    body = request.get_json(silent=True) or {}
+    try:
+        offset = float(body.get("offset_s"))
+    except (TypeError, ValueError):
+        return jsonify({"error": "offset_s must be a number"}), 400
+    if offset < 0:
+        return jsonify({"error": "offset_s must not be negative"}), 400
+
+    ok = get_state().repo.set_window(clip_id, offset, score=None, source="manual")
+    return (jsonify({"ok": True, "offset_s": offset}), 200) if ok else (
+        jsonify({"error": "not found"}), 404
+    )
 
 
 @bp.post("/clips/bulk-label")
@@ -176,6 +199,56 @@ def backfill():
 
     state.runner.register("backfill", handler)
     job = state.runner.submit("backfill", "Backfill clip metadata", exclusive=False)
+    return jsonify(job.to_dict())
+
+
+@bp.post("/maintenance/relocate")
+def relocate():
+    """Find the wake word inside every positive again, using the current model.
+
+    Offsets are cached, so a clip located by a weak early model keeps that
+    position forever unless asked to reconsider. After training a better model
+    this is worth re-running -- especially for the clips it could not find at
+    all last time.
+    """
+    state = get_state()
+    body = request.get_json(silent=True) or {}
+    only_guessed = bool(body.get("only_guessed", True))
+
+    def handler(ctx):
+        from data_generator.windowing import WakeWordLocator
+        from utils.audio_utils import frontend_from_config, load_frontend_spec
+
+        model_path = state.models_dir / "wake_word.onnx"
+        spec = (
+            load_frontend_spec(model_path.with_suffix(".frontend.json"))
+            or frontend_from_config(state.config)
+        )
+        locator = WakeWordLocator(model_path, spec, state.config["audio"]["sample_rate"])
+        if not locator.available:
+            raise RuntimeError(
+                f"No usable model to locate with: {locator.unavailable_reason}. "
+                f"Train one first."
+            )
+
+        # Default to only the ones the model previously could not find.
+        # Re-locating everything is available but rarely what you want: a
+        # position set by hand is a human decision and gets overwritten too.
+        clips = state.repo.query(
+            labels=["wake_word"],
+            window_sources=["energy"] if only_guessed else None,
+            limit=1_000_000,
+        )["items"]
+
+        ctx.log(f"Re-locating the wake word in {len(clips)} recordings")
+        result = locator.locate_clips(state.repo, clips, ctx)
+        ctx.log(
+            f"Found by model: {result['model']}, still guessing: {result['energy']}"
+        )
+        return result
+
+    state.runner.register("relocate", handler)
+    job = state.runner.submit("relocate", "Re-locate wake words", exclusive=False)
     return jsonify(job.to_dict())
 
 

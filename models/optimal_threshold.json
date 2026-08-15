@@ -1,6 +1,8 @@
 {
-  "optimal_threshold": 0.75,
-  "source": "realworld_sweep",
-  "recall": 0.905,
-  "false_accepts_per_hour": 0.0
+  "optimal_threshold": 0.9487162828445435,
+  "auc": 0.9933939437826397,
+  "fpr_at_threshold": 0.023107714701601164,
+  "tpr_at_threshold": 0.9370277078085643,
+  "fpr_target_met": false,
+  "note": "Per-window rate on the augmented test set, not false accepts per hour. Run the real-world evaluation for that."
 }

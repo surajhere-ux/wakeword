@@ -1,5 +1,147 @@
 [
   {
+    "id": "20260815-193211",
+    "name": "test1",
+    "created_at": 1786802531.663665,
+    "created_str": "2026-08-15 19:32",
+    "wake_word": "pepper",
+    "path": "models\\registry\\20260815-193211\\model.onnx",
+    "size_kb": 3075.7,
+    "metrics": {
+      "auc": 0.99339,
+      "threshold": 0.9487,
+      "accuracy": 0.96484,
+      "precision": 0.94616,
+      "recall": 0.93703,
+      "f1": 0.94157,
+      "false_positive_rate": 0.02311,
+      "fpr_target_met": false,
+      "confusion_matrix": [
+        [
+          5369,
+          127
+        ],
+        [
+          150,
+          2232
+        ]
+      ],
+      "test_samples": 7878,
+      "frontend": {
+        "version": 2,
+        "sample_rate": 16000,
+        "n_mels": 80,
+        "n_fft": 512,
+        "hop_length": 160,
+        "win_length": 400,
+        "fmin": 60.0,
+        "fmax": 7800.0,
+        "n_frames": 151,
+        "center": false,
+        "power": 1.0,
+        "normalization": "pcen",
+        "pcen": {
+          "time_constant": 0.4,
+          "alpha": 0.98,
+          "delta": 2.0,
+          "r": 0.5,
+          "eps": 1e-06
+        }
+      }
+    },
+    "dataset": {
+      "train": {
+        "total": 50308,
+        "positive": 11176,
+        "negative": 39132,
+        "shape": [
+          50308,
+          151,
+          80,
+          1
+        ]
+      },
+      "val": {
+        "total": 7885,
+        "positive": 2641,
+        "negative": 5244,
+        "shape": [
+          7885,
+          151,
+          80,
+          1
+        ]
+      },
+      "test": {
+        "total": 7878,
+        "positive": 2382,
+        "negative": 5496,
+        "shape": [
+          7878,
+          151,
+          80,
+          1
+        ]
+      }
+    },
+    "notes": "",
+    "active": false
+  },
+  {
+    "id": "20260815-183201",
+    "name": "located-windows",
+    "created_at": 1786798921.820027,
+    "created_str": "2026-08-15 18:32",
+    "wake_word": "pepper",
+    "path": "models\\registry\\20260815-183201\\model.onnx",
+    "size_kb": 3075.7,
+    "metrics": {
+      "auc": 0.99079,
+      "threshold": 0.9476,
+      "accuracy": 0.95989,
+      "precision": 0.95789,
+      "recall": 0.90722,
+      "f1": 0.93187,
+      "false_positive_rate": 0.01729,
+      "fpr_target_met": false,
+      "confusion_matrix": [
+        [
+          5401,
+          95
+        ],
+        [
+          221,
+          2161
+        ]
+      ],
+      "test_samples": 7878,
+      "frontend": {
+        "version": 2,
+        "sample_rate": 16000,
+        "n_mels": 80,
+        "n_fft": 512,
+        "hop_length": 160,
+        "win_length": 400,
+        "fmin": 60.0,
+        "fmax": 7800.0,
+        "n_frames": 151,
+        "center": false,
+        "power": 1.0,
+        "normalization": "pcen",
+        "pcen": {
+          "time_constant": 0.4,
+          "alpha": 0.98,
+          "delta": 2.0,
+          "r": 0.5,
+          "eps": 1e-06
+        }
+      }
+    },
+    "dataset": {},
+    "notes": "Positives cropped to the located wake word; negatives tiled into overlapping windows",
+    "active": false
+  },
+  {
     "id": "20260815-133047",
     "name": "pcen-v2-noise-balanced",
     "created_at": 1786780847.7052598,

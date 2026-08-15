@@ -168,6 +168,8 @@ export function LivePage({ live }: { live: ReturnType<typeof useLive> }) {
               </p>
             )}
           </Card>
+
+          <DetectionFeed status={status} running={running} />
         </div>
 
         <div className="space-y-4">
@@ -222,9 +224,15 @@ export function LivePage({ live }: { live: ReturnType<typeof useLive> }) {
               />
               <StatTile
                 label="CPU"
-                value={status?.cpu_percent != null ? `${status.cpu_percent}%` : '—'}
-                tone={(status?.cpu_percent ?? 0) > 25 ? 'warn' : 'good'}
-                hint="this process"
+                value={
+                  status?.cpu_percent_machine != null
+                    ? `${status.cpu_percent_machine}%`
+                    : status?.cpu_percent != null
+                      ? `${status.cpu_percent}%`
+                      : '—'
+                }
+                tone={(status?.cpu_percent_machine ?? 0) > 10 ? 'warn' : 'good'}
+                hint={status?.cpu_percent_machine != null ? 'of this PC' : 'this process'}
               />
               <StatTile
                 label="Inference"
@@ -289,35 +297,48 @@ export function LivePage({ live }: { live: ReturnType<typeof useLive> }) {
           <RuntimeCard status={status} />
         </div>
       </div>
-
-      <Card title="Recent detections" padded={false}>
-        {status?.recent_detections?.length ? (
-          <ul className="divide-y divide-[var(--border-subtle)]">
-            {[...status.recent_detections].reverse().map((event) => (
-              <li key={event.timestamp} className="flex items-center gap-3 px-4 py-2.5 sm:px-5">
-                <span
-                  className={clsx(
-                    'size-2 shrink-0 rounded-full',
-                    event.false_positive ? 'bg-rose-500' : 'bg-emerald-500',
-                  )}
-                />
-                <span className="tabular text-sm">{event.time_str}</span>
-                <span className="tabular text-xs text-muted">peak {event.peak.toFixed(3)}</span>
-                {event.false_positive && (
-                  <Badge className="border-rose-500/30 bg-rose-500/15 text-rose-500">
-                    marked wrong
-                  </Badge>
-                )}
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <p className="px-5 py-8 text-center text-xs text-muted">
-            {running ? `Say “${status?.phrase}” to test it.` : 'Start listening to test the model.'}
-          </p>
-        )}
-      </Card>
     </div>
+  )
+}
+
+/**
+ * Lives in the left column, under the spectrogram.
+ *
+ * It used to sit full-width below the whole grid, which on a desktop left a
+ * screen-height hole between the spectrogram and it -- the right column is much
+ * taller than the left, and nothing filled the gap.
+ */
+function DetectionFeed({ status, running }: { status: LiveStatus | null; running: boolean }) {
+  const events = status?.recent_detections ?? []
+
+  return (
+    <Card title="Recent detections" padded={false}>
+      {events.length ? (
+        <ul className="divide-y divide-[var(--border-subtle)]">
+          {[...events].reverse().map((event) => (
+            <li key={event.timestamp} className="flex items-center gap-3 px-4 py-2.5 sm:px-5">
+              <span
+                className={clsx(
+                  'size-2 shrink-0 rounded-full',
+                  event.false_positive ? 'bg-rose-500' : 'bg-emerald-500',
+                )}
+              />
+              <span className="tabular text-sm">{event.time_str}</span>
+              <span className="tabular text-xs text-muted">peak {event.peak.toFixed(3)}</span>
+              {event.false_positive && (
+                <Badge className="border-rose-500/30 bg-rose-500/15 text-rose-500">
+                  marked wrong
+                </Badge>
+              )}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="px-5 py-8 text-center text-xs text-muted">
+          {running ? `Say “${status?.phrase ?? 'the wake word'}” to test it.` : 'Start listening to test the model.'}
+        </p>
+      )}
+    </Card>
   )
 }
 
@@ -330,6 +351,12 @@ function RuntimeCard({ status }: { status: LiveStatus | null }) {
     ['Frames run', String(status.frames_processed ?? 0)],
     ['Frames skipped', String(status.frames_skipped ?? 0)],
   ]
+  if (status.cpu_percent != null) {
+    // The Session tile shows the share of the machine, which is the number
+    // that answers "is this eating my computer". This is the raw psutil
+    // figure behind it, for anyone comparing against Task Manager.
+    rows.push(['CPU', `${status.cpu_percent}% of one core`])
+  }
 
   return (
     <Card title="Runtime">

@@ -159,6 +159,11 @@ def build_collector(ctx=None, wake_word: str = "pepper", onefile: bool = True) -
         raise RuntimeError(f"Build finished but {artifact} was not produced")
 
     size_mb = artifact.stat().st_size / 1024 / 1024
+
+    if ctx:
+        ctx.progress(0.95, "verifying", "Checking the executable runs")
+    _verify(artifact, ctx)
+
     if ctx:
         ctx.log(f"Built {artifact.name} — {size_mb:.1f} MB")
         ctx.log("Send this single file to whoever is recording for you.")
@@ -172,6 +177,45 @@ def build_collector(ctx=None, wake_word: str = "pepper", onefile: bool = True) -
         "kind": "exe",
         "instructions": _instructions(artifact.name),
     }
+
+
+def _verify(artifact: Path, ctx=None, attempts: int = 3) -> None:
+    """Run the built executable once and make sure it starts.
+
+    A one-file build unpacks itself at every launch, and that can fail on a
+    freshly written file -- typically because antivirus still has a DLL open,
+    which surfaces as "decompression resulted in return code -1" and an
+    immediate exit. Retried because it is genuinely transient; raised if it
+    keeps happening, because the alternative is discovering it on somebody
+    else's computer.
+    """
+    last = ""
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(3)
+        try:
+            result = subprocess.run(
+                [str(artifact), "--selftest"],
+                cwd=str(artifact.parent), capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=180,
+            )
+        except subprocess.TimeoutExpired:
+            last = "the executable did not respond within 3 minutes"
+            continue
+
+        if result.returncode == 0:
+            if ctx and attempt:
+                ctx.log(f"Started on attempt {attempt + 1} (the first launch failed)")
+            return
+        last = (result.stdout + result.stderr).strip().replace("\n", " ")[-300:]
+        if ctx:
+            ctx.log(f"Launch check failed, retrying: {last[:120]}")
+
+    raise RuntimeError(
+        f"{artifact.name} was built but does not start: {last}\n"
+        "This is usually antivirus interfering with the packed file. Add the "
+        "dist_exe folder to its exclusions, or use the portable ZIP instead."
+    )
 
 
 def _build_zip(ctx=None, wake_word: str = "pepper") -> dict:

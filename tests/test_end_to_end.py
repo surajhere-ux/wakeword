@@ -313,6 +313,31 @@ def test_idle_telemetry_carries_the_full_status_shape(client):
     assert set(idle["detections"]) >= {"total_detections", "false_positives", "fp_rate"}
 
 
+def test_wrong_trigger_is_counted_once_per_detection():
+    """Two taps on "Wrong trigger" must not count as two wrong triggers.
+
+    The counter used to increment on every call, so a second tap -- or a tap
+    with nothing detected yet -- inflated it, and the session panel could show
+    more wrong triggers than triggers, at a false-positive rate above 100%.
+    """
+    from engine.event_handler import EventHandler
+
+    events = EventHandler()
+
+    assert events.mark_false_positive()["false_positives"] == 0
+
+    events.on_detection(confidence=0.9, smoothed_confidence=0.9, peak=0.9)
+    assert events.mark_false_positive()["false_positives"] == 1
+
+    stats = events.mark_false_positive()
+    assert stats["false_positives"] == 1
+    assert stats["fp_rate"] <= 1.0
+
+    events.on_detection(confidence=0.8, smoothed_confidence=0.8, peak=0.8)
+    assert events.mark_false_positive()["false_positives"] == 2
+    assert events.stats["total_detections"] == 2
+
+
 def test_session_groups_clips_and_labels_them_together(client):
     created = client.post(
         "/api/sessions", json={"kind": "continuous", "name": "Music test"}
