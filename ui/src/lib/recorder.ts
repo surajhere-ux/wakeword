@@ -143,9 +143,30 @@ export class AudioRecorder {
     this.recording = true
   }
 
+  /** Seconds captured since the last start or flush. */
+  get captured(): number {
+    return this.chunks.reduce((sum, chunk) => sum + chunk.length, 0) / this.sampleRate
+  }
+
   /** Stops and returns a 16 kHz mono WAV. */
   stop(): Blob {
     this.recording = false
+    return this.drain()
+  }
+
+  /**
+   * Returns everything captured so far and starts a fresh segment without
+   * closing the microphone.
+   *
+   * This is what makes open-mic sessions possible: the mic stays open for
+   * minutes while the page hands the server one reviewable clip at a time,
+   * instead of accumulating one enormous buffer that is lost if the tab dies.
+   */
+  flush(): Blob {
+    return this.drain()
+  }
+
+  private drain(): Blob {
     const captured = concat(this.chunks)
     this.chunks = []
     const resampled = resample(captured, this.sampleRate, TARGET_SAMPLE_RATE)

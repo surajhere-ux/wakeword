@@ -39,6 +39,8 @@ data/live/*.db-wal
 data/live/*.db-shm
 
 # ---- Models (large binaries) ----
+# Downloadable bundles are rebuilt on request and each contains a copy of a model.
+models/bundles/
 models/*.pt
 models/*.keras
 models/*.onnx

@@ -29,7 +29,7 @@ def run_ui(args) -> None:
     run_dashboard(
         args.config,
         model_path=args.model,
-        autostart=not args.no_listen,
+        autostart=args.listen,
         open_browser=args.open,
     )
 
@@ -163,8 +163,11 @@ def main() -> None:
 
     ui = sub.add_parser("ui", help="Web interface (recommended)")
     ui.add_argument("--model", default=None)
-    ui.add_argument("--no-listen", action="store_true",
-                    help="Start the server without starting the detector")
+    # The microphone stays off until asked for. --no-listen is kept because it
+    # was the old flag and is now simply the default.
+    ui.add_argument("--listen", action="store_true",
+                    help="Start detecting straight away instead of waiting for Start")
+    ui.add_argument("--no-listen", action="store_true", help=argparse.SUPPRESS)
     ui.add_argument("--open", action="store_true", help="Open a browser window")
     ui.set_defaults(func=run_ui)
 

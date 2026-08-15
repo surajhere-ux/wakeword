@@ -154,7 +154,69 @@ def plot(name: str):
 
     if not path.exists():
         return jsonify({"error": "plot not generated yet"}), 404
-    return send_file(str(path), mimetype="image/png")
+    # Absolute, because send_file resolves relative paths against dashboard/.
+    return send_file(str(path.resolve()), mimetype="image/png")
+
+
+@bp.get("/<version_id>/download")
+def download(version_id: str):
+    """A self-contained ZIP of this version: model, front-end, and a runner.
+
+    The front end travels with the model deliberately. A bare .onnx runs
+    happily against the wrong features and simply never fires.
+    """
+    from model.bundle import build_bundle
+
+    state = get_state()
+    entry = _registry().get(version_id)
+    if entry is None:
+        return jsonify({"error": "not found"}), 404
+
+    directory = Path(entry["path"]).parent
+    threshold = _version_threshold(directory, state)
+
+    realworld = {}
+    realworld_path = directory / "model.realworld.json"
+    if realworld_path.exists():
+        try:
+            realworld = json.loads(realworld_path.read_text(encoding="utf-8"))
+        except ValueError:
+            pass
+
+    safe = "".join(c if c.isalnum() or c in "-_" else "-" for c in entry["name"]).strip("-")
+    # Absolute: send_file resolves a relative path against the Flask app root
+    # (dashboard/), not the working directory the model lives under.
+    output = (state.models_dir / "bundles" / f"{safe or 'model'}-{entry['id']}.zip").resolve()
+
+    try:
+        result = build_bundle(
+            entry["path"], output,
+            name=entry["name"],
+            wake_word=entry.get("wake_word") or state.wake_word,
+            threshold=threshold,
+            metrics=entry.get("metrics", {}),
+            realworld=realworld,
+            notes=entry.get("notes", ""),
+        )
+    except FileNotFoundError as exc:
+        return jsonify({"error": str(exc)}), 409
+
+    return send_file(result["path"], as_attachment=True, download_name=output.name)
+
+
+def _version_threshold(directory: Path, state) -> float:
+    """The threshold this version was measured at, not the one in use now."""
+    for candidate in (directory / "model.realworld.json", directory / "optimal_threshold.json"):
+        if not candidate.exists():
+            continue
+        try:
+            data = json.loads(candidate.read_text(encoding="utf-8"))
+        except ValueError:
+            continue
+        value = data.get("recommended_threshold", data.get("optimal_threshold"))
+        if value is not None:
+            return float(value)
+    return float(state.config["wake_word"]["sensitivity"])
 
 
 @bp.post("/threshold/apply")

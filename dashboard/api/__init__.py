@@ -15,6 +15,7 @@ BLUEPRINT_MODULES = (
     "live",
     "data",
     "record",
+    "sessions",
     "train",
     "models",
     "share",

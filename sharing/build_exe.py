@@ -37,10 +37,13 @@ EXCLUDES = (
     "PyQt5", "PySide2", "notebook", "jupyter", "sounddevice",
 )
 
+# Only what collector_app.py actually reaches. `engine` used to be listed here
+# and pulled in the detector, which imports onnxruntime -- a module this build
+# deliberately excludes, so the executable failed at import time.
 HIDDEN_IMPORTS = (
-    "engine", "dashboard.api.record", "dashboard.api.data",
-    "sharing.packager", "sharing.netinfo", "data_store",
-    "soundfile", "qrcode", "cryptography",
+    "data_store", "data_store.prompts", "data_store.repository", "data_store.schema",
+    "sharing.packager", "sharing.netinfo", "utils.runtime", "utils.logger",
+    "soundfile", "qrcode", "qrcode.image.pil", "cryptography",
     "flask", "werkzeug", "jinja2", "click", "itsdangerous",
 )
 

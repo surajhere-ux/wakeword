@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   CartesianGrid,
   Line,
@@ -18,6 +18,7 @@ import {
   Card,
   ConfirmDialog,
   EmptyState,
+  Input,
   ProgressBar,
   Spinner,
   StatTile,
@@ -31,6 +32,7 @@ export function TrainPage({ jobs }: { jobs: ReturnType<typeof useJobs> }) {
   const dataset = useAsync(() => api.train.datasetInfo())
   const stats = useAsync(() => api.data.stats())
   const [confirm, setConfirm] = useState<null | 'synthesize'>(null)
+  const [runName, setRunName] = useState('')
 
   const active = jobs.active
   const lastTrain = jobs.jobs.find((job) => job.type === 'train')
@@ -92,7 +94,19 @@ export function TrainPage({ jobs }: { jobs: ReturnType<typeof useJobs> }) {
                 busy={active?.type === 'train'}
                 disabled={!!active || !dataset.data?.exists}
                 action="Train"
-                onRun={() => submit('train')}
+                onRun={() => {
+                  void submit('train', { name: runName.trim() || undefined })
+                  setRunName('')
+                }}
+                extra={
+                  <Input
+                    value={runName}
+                    maxLength={60}
+                    placeholder="Name this model (optional) — e.g. with-music-v2"
+                    onChange={(event) => setRunName(event.target.value)}
+                    className="mt-2 text-xs"
+                  />
+                }
                 status={
                   environment.data?.cuda_available
                     ? `on ${environment.data.gpu_name ?? 'GPU'}`
@@ -249,6 +263,7 @@ function StepRow({
   disabled,
   ready,
   onRun,
+  extra,
 }: {
   number: number
   title: string
@@ -259,6 +274,8 @@ function StepRow({
   disabled?: boolean
   ready?: boolean
   onRun: () => void
+  /** Rendered under the status line — a per-step input, for example. */
+  extra?: ReactNode
 }) {
   return (
     <li className="flex gap-3 px-4 py-4 sm:px-5">
@@ -274,6 +291,7 @@ function StepRow({
         <h3 className="text-sm font-semibold">{title}</h3>
         <p className="mt-0.5 text-xs leading-relaxed text-secondary">{description}</p>
         <p className="mt-1 text-[11px] text-muted">{status}</p>
+        {extra}
       </div>
       <Button
         size="sm"

@@ -3,6 +3,7 @@ import { api, type ClipStats } from '@/lib/api'
 import { clsx } from '@/lib/format'
 import { useJobs, useLive } from '@/hooks/useLive'
 import { Shell, useRoute } from '@/components/Shell'
+import { ErrorBoundary } from '@/components/ErrorBoundary'
 import { Spinner, ToastProvider } from '@/components/ui'
 import { LivePage } from '@/pages/Live'
 import { RecordPage } from '@/pages/Record'
@@ -43,7 +44,9 @@ export default function App() {
   }
 
   return (
-    <ToastProvider>{mode === 'collector' ? <CollectorApp /> : <Studio />}</ToastProvider>
+    <ErrorBoundary>
+      <ToastProvider>{mode === 'collector' ? <CollectorApp /> : <Studio />}</ToastProvider>
+    </ErrorBoundary>
   )
 }
 
@@ -69,15 +72,22 @@ function Studio() {
       jobBadge={jobs.active ? 1 : 0}
       reviewBadge={stats?.unreviewed ?? 0}
     >
-      <Suspense fallback={<PageFallback />}>
-        {route === 'live' && <LivePage live={live} />}
-        {route === 'record' && <RecordPage />}
-        {route === 'data' && <DataPage />}
-        {route === 'train' && <TrainPage jobs={jobs} />}
-        {route === 'models' && <ModelsPage />}
-        {route === 'share' && <SharePage jobs={jobs} />}
-        {route === 'settings' && <SettingsPage onWakeWordChanged={() => window.location.reload()} />}
-      </Suspense>
+      {/* Keyed per route so recovering from one page's error does not leave
+          the next page rendering the failed state. The boundary sits inside
+          the Shell so navigation always survives. */}
+      <ErrorBoundary key={route} where={`the ${route} page`}>
+        <Suspense fallback={<PageFallback />}>
+          {route === 'live' && <LivePage live={live} />}
+          {route === 'record' && <RecordPage />}
+          {route === 'data' && <DataPage />}
+          {route === 'train' && <TrainPage jobs={jobs} />}
+          {route === 'models' && <ModelsPage />}
+          {route === 'share' && <SharePage jobs={jobs} />}
+          {route === 'settings' && (
+            <SettingsPage onWakeWordChanged={() => window.location.reload()} />
+          )}
+        </Suspense>
+      </ErrorBoundary>
     </Shell>
   )
 }

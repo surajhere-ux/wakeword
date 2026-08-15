@@ -62,11 +62,13 @@ def _register_handlers(state) -> None:
             if info_path.exists():
                 dataset_info = json.loads(info_path.read_text(encoding="utf-8"))
 
+            params = ctx._job.params
             entry = registry.add(
                 export["path"],
+                name=(params.get("name") or "").strip()[:60] or None,
                 metrics=result.get("evaluation", {}),
                 dataset_info=dataset_info.get("splits", {}),
-                notes=ctx._job.params.get("notes", ""),
+                notes=params.get("notes", ""),
             )
             result["registry_entry"] = entry
             ctx.log(

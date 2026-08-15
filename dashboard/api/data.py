@@ -45,6 +45,7 @@ def clips():
         contributors=_csv("contributors"),
         sources=_csv("sources"),
         candidate_types=_csv("candidate_types"),
+        sessions=_csv("sessions"),
         tags=_csv("tags"),
         source_pack=request.args.get("pack"),
         min_score=request.args.get("min_score", type=float),

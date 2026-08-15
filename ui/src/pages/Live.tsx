@@ -213,12 +213,12 @@ export function LivePage({ live }: { live: ReturnType<typeof useLive> }) {
 
           <Card title="Session">
             <div className="grid grid-cols-2 gap-2">
-              <StatTile label="Detections" value={status?.detections.total_detections ?? 0} />
+              <StatTile label="Detections" value={status?.detections?.total_detections ?? 0} />
               <StatTile
                 label="Wrong"
-                value={status?.detections.false_positives ?? 0}
-                tone={(status?.detections.false_positives ?? 0) > 0 ? 'warn' : 'neutral'}
-                hint={percent(status?.detections.fp_rate ?? 0) + ' of triggers'}
+                value={status?.detections?.false_positives ?? 0}
+                tone={(status?.detections?.false_positives ?? 0) > 0 ? 'warn' : 'neutral'}
+                hint={percent(status?.detections?.fp_rate ?? 0) + ' of triggers'}
               />
               <StatTile
                 label="CPU"
@@ -341,6 +341,13 @@ function RuntimeCard({ status }: { status: LiveStatus | null }) {
           </div>
         ))}
       </dl>
+      {status.provider_fallback && (
+        <p className="mt-2.5 text-[11px] leading-relaxed text-amber-500">
+          {status.provider_fallback.requested.replace('ExecutionProvider', '')} was requested
+          but could not load, so this is running on the processor. Settings → Performance
+          explains why and can fix it.
+        </p>
+      )}
       {status.frontend_version === 1 && (
         <p className="mt-2.5 text-[11px] leading-relaxed text-amber-500">
           This model uses the original front-end with no noise normalisation. Retraining will

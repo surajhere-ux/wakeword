@@ -101,10 +101,75 @@ def create_collector_app(wake_word: str = "pepper", contributor: str = "") -> Fl
     @app.post("/api/record/session")
     def session():
         body = request.get_json(silent=True) or {}
+        return jsonify(repo.start_session(
+            session_id=body.get("session_id"),
+            name=(body.get("name") or "").strip()[:80],
+            kind=body.get("kind", "guided"),
+            contributor=contributor or "friend",
+            template_id=body.get("template_id"),
+        ))
+
+    # -- sessions ---------------------------------------------------------
+    # The collector gets the same session handling as the studio, so an
+    # open-mic stretch can be recorded now and judged afterwards rather than
+    # forcing every clip to be decided the instant it is recorded.
+
+    @app.get("/api/sessions")
+    def list_sessions():
+        from data_store import SESSION_KINDS
+
         return jsonify({
-            "session_id": body.get("session_id") or f"rec_{int(time.time())}",
-            "contributor": contributor,
+            "sessions": repo.list_sessions(limit=200),
+            "kinds": list(SESSION_KINDS),
         })
+
+    @app.post("/api/sessions")
+    def create_session():
+        body = request.get_json(silent=True) or {}
+        return jsonify(repo.start_session(
+            session_id=body.get("session_id"),
+            name=(body.get("name") or "").strip()[:80],
+            kind=body.get("kind", "continuous"),
+            contributor=contributor or "friend",
+        ))
+
+    @app.post("/api/sessions/<session_id>/end")
+    def end_session(session_id: str):
+        return jsonify(repo.end_session(session_id) or {"error": "not found"})
+
+    @app.patch("/api/sessions/<session_id>")
+    def rename_session(session_id: str):
+        body = request.get_json(silent=True) or {}
+        return jsonify(repo.update_session(
+            session_id,
+            name=(body["name"].strip()[:80] if "name" in body else None),
+            notes=(body["notes"][:500] if "notes" in body else None),
+        ) or {"error": "not found"})
+
+    @app.post("/api/sessions/<session_id>/label-all")
+    def label_session(session_id: str):
+        from data_store import LABELS
+
+        body = request.get_json(silent=True) or {}
+        label = body.get("label")
+        if label not in LABELS:
+            return jsonify({"error": f"label must be one of {list(LABELS)}"}), 400
+
+        labels = ["unreviewed"] if body.get("only_unreviewed", True) else None
+        clips = repo.query(sessions=[session_id], labels=labels, limit=1_000_000)["items"]
+        if not clips:
+            return jsonify({"updated": 0})
+        result = repo.bulk_set_label(
+            [c["clip_id"] for c in clips], label, body.get("tags"), label_source="session"
+        )
+        result["session"] = repo.get_session(session_id)
+        return jsonify(result)
+
+    @app.delete("/api/sessions/<session_id>")
+    def delete_session(session_id: str):
+        return jsonify(repo.delete_session(
+            session_id, delete_clips=request.args.get("delete_clips") == "true"
+        ))
 
     @app.post("/api/record/upload")
     def upload():
@@ -141,11 +206,13 @@ def create_collector_app(wake_word: str = "pepper", contributor: str = "") -> Fl
         sf.write(str(path), audio, sr, subtype="PCM_16")
 
         form = request.form
+        candidate_type = form.get("candidate_type", "prompted")
         stored = repo.add_clip(
             audio_path=path, audio=audio, clip_id=clip_id,
             source="guided_recording",
             contributor=contributor or "friend",
-            candidate_type="prompted",
+            candidate_type=candidate_type if candidate_type in ("prompted", "continuous")
+            else "prompted",
             label=form.get("label", "unreviewed"),
             tags=[t for t in (form.get("tags") or "").split(",") if t],
             prompt=form.get("prompt"),
@@ -176,9 +243,14 @@ def create_collector_app(wake_word: str = "pepper", contributor: str = "") -> Fl
 
     @app.get("/api/data/clips")
     def clips():
-        raw = request.args.get("labels")
+        def csv(name):
+            raw = request.args.get(name)
+            return [v for v in raw.split(",") if v] if raw else None
+
         return jsonify(repo.query(
-            labels=[v for v in raw.split(",") if v] if raw else None,
+            labels=csv("labels"),
+            sessions=csv("sessions"),
+            candidate_types=csv("candidate_types"),
             limit=min(int(request.args.get("limit", 60)), 300),
             offset=int(request.args.get("offset", 0)),
         ))
@@ -293,7 +365,12 @@ def main(argv=None) -> None:
 
     app = create_collector_app(wake_word, contributor)
 
-    from sharing.netinfo import ensure_certificate, qr_ascii, server_urls
+    from sharing.netinfo import ensure_certificate, prepare_console, qr_ascii, server_urls
+
+    # This runs on somebody else's machine, in whatever console it gives us.
+    # A legacy Windows code page cannot encode the QR's block characters, and
+    # printing them there is fatal -- so ask first, and draw in ASCII if not.
+    unicode_ok = prepare_console()
 
     use_https = not args.no_https
     ssl_context = ensure_certificate(work / "certs") if use_https else None
@@ -301,7 +378,7 @@ def main(argv=None) -> None:
 
     print()
     print("=" * 62)
-    print(f"  Pepper Collector — recording data for the wake word '{wake_word}'")
+    print(f"  Pepper Collector - recording data for the wake word '{wake_word}'")
     print("=" * 62)
     print()
     print(f"  On this computer : {urls['local']}")
@@ -309,7 +386,7 @@ def main(argv=None) -> None:
     print()
     print("  Your phone must be on the same Wi-Fi as this computer.")
     if use_https:
-        print("  The browser will warn the certificate is not trusted —")
+        print("  The browser will warn the certificate is not trusted -")
         print("  choose Advanced, then Proceed. That is expected and safe;")
         print("  the certificate is generated on this machine and never leaves it.")
     else:
@@ -318,11 +395,12 @@ def main(argv=None) -> None:
     print()
     print(f"  Recordings are saved to: {work}")
     print()
-    ascii_qr = qr_ascii(urls["lan"])
+    ascii_qr = qr_ascii(urls["lan"], ascii_only=not unicode_ok)
     if ascii_qr:
         print("  Scan this with your phone camera:")
         print(ascii_qr)
-    print("  Press Ctrl+C when you are finished.")
+    print("  Nothing is recorded until you press Start in the browser.")
+    print("  Press Ctrl+C here when you are finished.")
     print()
 
     if not args.no_browser:

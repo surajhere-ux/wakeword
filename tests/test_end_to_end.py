@@ -285,3 +285,205 @@ def test_dataset_build_produces_usable_splits(project, client):
     assert len(x_train) == len(y_train)
     assert set(np.unique(y_train)) <= {0, 1}
     repo.close()
+
+
+# ---------------------------------------------------------------------------
+# Sessions
+# ---------------------------------------------------------------------------
+
+
+def test_idle_telemetry_carries_the_full_status_shape(client):
+    """A stopped detector must still report every field it reports when running.
+
+    The pusher used to emit ``{"is_running": false}`` on an idle tick. The Live
+    page read ``status.detections.total_detections`` off that, threw, and React
+    unmounted the entire interface -- pressing Stop turned the window black.
+    """
+    from dashboard.state import get_state
+
+    state = get_state()
+    running = client.get("/api/live/status").get_json()
+    assert running["detections"] is not None
+
+    # Whatever the pusher would emit for a stopped detector.
+    idle = state.detector.get_status()
+    assert idle["is_running"] is False
+    for key in ("detections", "recent_detections", "phrase", "threshold", "vad"):
+        assert key in idle, f"idle status is missing {key!r}"
+    assert set(idle["detections"]) >= {"total_detections", "false_positives", "fp_rate"}
+
+
+def test_session_groups_clips_and_labels_them_together(client):
+    created = client.post(
+        "/api/sessions", json={"kind": "continuous", "name": "Music test"}
+    ).get_json()
+    session_id = created["session_id"]
+    assert created["open"] is True
+
+    for index in range(3):
+        response = client.post(
+            "/api/record/upload",
+            data={
+                "audio": (io.BytesIO(wav_bytes(1.0, 300 + index * 50, index + 90)), "seg.wav"),
+                "label": "unreviewed",
+                "candidate_type": "continuous",
+                "session_id": session_id,
+                "contributor": "me",
+            },
+            content_type="multipart/form-data",
+        )
+        assert response.status_code == 200
+
+    listing = client.get("/api/sessions").get_json()["sessions"]
+    session = next(s for s in listing if s["session_id"] == session_id)
+    assert session["clip_count"] == 3
+    assert session["unreviewed"] == 3
+
+    # The whole point: one action labels the entire sitting.
+    result = client.post(
+        f"/api/sessions/{session_id}/label-all", json={"label": "background"}
+    ).get_json()
+    assert result["updated"] == 3
+    assert result["session"]["by_label"]["background"] == 3
+
+    clips = client.get(f"/api/data/clips?sessions={session_id}").get_json()
+    assert clips["total"] == 3
+    assert {c["label"] for c in clips["items"]} == {"background"}
+
+    ended = client.post(f"/api/sessions/{session_id}/end").get_json()
+    assert ended["open"] is False
+
+
+def test_label_all_leaves_hand_made_decisions_alone(client):
+    session_id = client.post("/api/sessions", json={"kind": "continuous"}).get_json()[
+        "session_id"
+    ]
+    for index in range(2):
+        client.post(
+            "/api/record/upload",
+            data={
+                "audio": (io.BytesIO(wav_bytes(1.0, 700 + index * 90, index + 40)), "seg.wav"),
+                "label": "unreviewed",
+                "session_id": session_id,
+            },
+            content_type="multipart/form-data",
+        )
+
+    first = client.get(f"/api/data/clips?sessions={session_id}").get_json()["items"][0]
+    client.post(f"/api/data/clips/{first['clip_id']}/label", json={"label": "wake_word"})
+
+    client.post(f"/api/sessions/{session_id}/label-all", json={"label": "background"})
+
+    labels = {
+        c["clip_id"]: c["label"]
+        for c in client.get(f"/api/data/clips?sessions={session_id}").get_json()["items"]
+    }
+    assert labels[first["clip_id"]] == "wake_word"
+    assert list(labels.values()).count("background") == 1
+
+
+def test_deleting_a_session_keeps_the_clips_by_default(client):
+    session_id = client.post("/api/sessions", json={"kind": "continuous"}).get_json()[
+        "session_id"
+    ]
+    client.post(
+        "/api/record/upload",
+        data={
+            "audio": (io.BytesIO(wav_bytes(1.0, 512, 77)), "seg.wav"),
+            "session_id": session_id,
+        },
+        content_type="multipart/form-data",
+    )
+
+    result = client.delete(f"/api/sessions/{session_id}").get_json()
+    assert result["clips_deleted"] == 0
+    assert result["clips_kept"] == 1
+    assert client.get("/api/data/stats").get_json()["total"] == 1
+
+
+def test_pack_carries_sessions_across(project, client):
+    """A contributor's session survives export and import, namespaced by pack."""
+    from data_store import ClipRepository
+    from sharing.packager import export_pack, import_pack
+
+    session_id = client.post(
+        "/api/sessions", json={"kind": "continuous", "name": "Alex music"}
+    ).get_json()["session_id"]
+    for index in range(2):
+        client.post(
+            "/api/record/upload",
+            data={
+                "audio": (io.BytesIO(wav_bytes(1.0, 260 + index * 70, index + 5)), "seg.wav"),
+                "label": "background",
+                "session_id": session_id,
+            },
+            content_type="multipart/form-data",
+        )
+
+    source = ClipRepository("data/live/metadata.db", wake_word="pepper")
+    pack = project / "alex.pepperpack"
+    export_pack(source, pack, contributor="alex", wake_word="pepper", include_unreviewed=True)
+    source.close()
+
+    received = ClipRepository(project / "received.db", wake_word="pepper")
+    import_pack(received, pack, dest_dir=project / "imported")
+
+    sessions = received.list_sessions()
+    assert len(sessions) == 1
+    assert sessions[0]["kind"] == "imported"
+    assert sessions[0]["clip_count"] == 2
+    # Namespaced, so two friends' sessions cannot collide.
+    assert sessions[0]["session_id"] != session_id
+    assert "alex" in sessions[0]["name"]
+    received.close()
+
+
+# ---------------------------------------------------------------------------
+# Portable model bundle
+# ---------------------------------------------------------------------------
+
+
+def test_model_bundle_is_self_contained(project, tmp_path):
+    """The downloaded ZIP must carry the front end, not just the network.
+
+    A bare .onnx runs happily against the wrong features and simply never
+    fires, so a bundle without the spec is worse than no bundle.
+    """
+    import zipfile
+
+    from model.bundle import build_bundle
+
+    model = project / "models" / "fake.onnx"
+    model.write_bytes(b"not really onnx, but the bundler only copies it")
+    spec = {
+        "version": 2, "sample_rate": 16000, "n_mels": 80, "n_frames": 151,
+        "normalization": "pcen",
+    }
+    model.with_suffix(".frontend.json").write_text(json.dumps(spec), encoding="utf-8")
+
+    output = tmp_path / "bundle.zip"
+    result = build_bundle(
+        model, output, name="test-model", wake_word="pepper", threshold=0.75,
+    )
+    assert result["manifest"]["threshold"] == 0.75
+
+    with zipfile.ZipFile(output) as archive:
+        names = set(archive.namelist())
+    for required in (
+        "model.onnx", "model.frontend.json", "manifest.json", "detect.py",
+        "README.md", "requirements.txt",
+        "utils/audio_utils.py", "engine/feature_extractor.py",
+    ):
+        assert required in names, f"{required} missing from the bundle"
+
+
+def test_model_bundle_refuses_to_ship_without_the_front_end(project, tmp_path):
+    from model.bundle import build_bundle
+
+    model = project / "models" / "orphan.onnx"
+    model.write_bytes(b"x")
+
+    with pytest.raises(FileNotFoundError, match="frontend"):
+        build_bundle(
+            model, tmp_path / "b.zip", name="orphan", wake_word="pepper", threshold=0.7,
+        )

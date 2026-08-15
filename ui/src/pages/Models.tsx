@@ -59,7 +59,9 @@ export function ModelsPage() {
       {versions.length > 1 && (
         <Callout tone="info" title="Every training run is kept">
           If a new model turns out worse, activate the previous one and you are back to a working
-          detector immediately.
+          detector immediately. <strong>Download</strong> gives you a ZIP that runs anywhere —
+          the model, the feature extraction it was trained with, and a working
+          <code className="mx-1 rounded bg-[var(--surface-sunken)] px-1">detect.py</code>.
         </Callout>
       )}
 
@@ -194,6 +196,13 @@ function ModelRow({
         <Button size="sm" variant="ghost" onClick={onDetail} className="flex-1 sm:flex-none">
           Details
         </Button>
+        {version.exists && (
+          <a href={api.models.downloadUrl(version.id)} download className="flex-1 sm:flex-none">
+            <Button size="sm" variant="secondary" className="w-full">
+              Download
+            </Button>
+          </a>
+        )}
         {!active && version.exists && (
           <Button size="sm" variant="primary" onClick={onActivate} className="flex-1 sm:flex-none">
             Use this

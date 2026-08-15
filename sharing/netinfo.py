@@ -85,18 +85,73 @@ def qr_data_uri(url: str, box_size: int = 8) -> str | None:
     return f"data:image/png;base64,{encoded}"
 
 
-def qr_ascii(url: str) -> str:
-    """Terminal-drawable QR, for the collector's console window."""
+def qr_ascii(url: str, ascii_only: bool = False) -> str:
+    """Terminal-drawable QR, for the collector's console window.
+
+    ``qrcode.print_ascii`` draws with half-block glyphs, which a Windows
+    console running the legacy cp1252 code page cannot encode -- printing it
+    there raises ``UnicodeEncodeError`` and killed the packaged collector
+    before it served a single request. ``ascii_only`` falls back to two-space
+    blocks, which scan just as well and are pure ASCII.
+    """
     try:
         import qrcode
     except ImportError:
         return ""
+
     qr = qrcode.QRCode(border=1)
     qr.add_data(url)
     qr.make(fit=True)
-    out = io.StringIO()
-    qr.print_ascii(out=out, invert=True)
-    return out.getvalue()
+
+    if not ascii_only:
+        out = io.StringIO()
+        qr.print_ascii(out=out, invert=True)
+        return out.getvalue()
+
+    # One module -> two characters wide, so the code stays roughly square.
+    lines = []
+    for row in qr.get_matrix():
+        lines.append("".join("  " if cell else "##" for cell in row))
+    return "\n".join(lines)
+
+
+def console_supports_unicode(stream=None) -> bool:
+    """Whether block-drawing characters can be written to ``stream`` safely."""
+    import sys
+
+    stream = stream or sys.stdout
+    encoding = getattr(stream, "encoding", None) or "ascii"
+    try:
+        "█▀▄".encode(encoding)
+        return True
+    except (UnicodeEncodeError, LookupError):
+        return False
+
+
+def prepare_console() -> bool:
+    """Make the current console as Unicode-capable as it can be.
+
+    Returns whether block characters are safe to print afterwards. Called by
+    the collector, which runs in whatever console a contributor's machine
+    happens to give it.
+    """
+    import sys
+
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            ctypes.windll.kernel32.SetConsoleOutputCP(65001)
+        except Exception:
+            pass
+
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+    return console_supports_unicode()
 
 
 def ensure_certificate(cert_dir: str | Path = "certs", hosts: list[str] | None = None) -> tuple[str, str]:

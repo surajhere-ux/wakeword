@@ -14,7 +14,6 @@ PC's microphone.
 from __future__ import annotations
 
 import io
-import time
 import uuid
 
 import numpy as np
@@ -45,13 +44,17 @@ def templates():
 
 @bp.post("/session")
 def start_session():
+    """Open (or reopen) a recording session so its clips can be reviewed together."""
     body = request.get_json(silent=True) or {}
-    session_id = body.get("session_id") or f"rec_{int(time.time())}"
-    return jsonify({
-        "session_id": session_id,
-        "contributor": body.get("contributor", "me"),
-        "started_at": time.time(),
-    })
+    state = get_state()
+    session = state.repo.start_session(
+        session_id=body.get("session_id"),
+        name=(body.get("name") or "").strip()[:80],
+        kind=body.get("kind", "guided"),
+        contributor=(body.get("contributor") or "me").strip()[:40] or "me",
+        template_id=body.get("template_id"),
+    )
+    return jsonify(session)
 
 
 @bp.post("/upload")
@@ -87,6 +90,11 @@ def upload():
     form = request.form
     label = form.get("label", "unreviewed")
     contributor = form.get("contributor", "me") or "me"
+    # Segments of an open-mic session are judged afterwards, so they are stored
+    # as `continuous` rather than `prompted`: nothing about them was asked for.
+    candidate_type = form.get("candidate_type", "prompted")
+    if candidate_type not in ("prompted", "continuous"):
+        candidate_type = "prompted"
 
     clip_id = str(uuid.uuid4())
     raw_dir = state.data_dir / "live" / "raw"
@@ -101,7 +109,7 @@ def upload():
         clip_id=clip_id,
         source="guided_recording",
         contributor=contributor,
-        candidate_type="prompted",
+        candidate_type=candidate_type,
         label=label,
         tags=tags,
         prompt=form.get("prompt"),

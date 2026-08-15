@@ -11,6 +11,11 @@ python main.py ui
 Then open <http://localhost:8765>. Everything below is also reachable from
 there — the command line is for headless deployment and scripting.
 
+**The microphone does not switch on by itself.** Press *Start listening* on the
+Listen page, or pass `--listen`. Opening a window should not open your mic, and
+recording or training while the detector holds the microphone fails in
+confusing ways.
+
 ---
 
 ## How it works
@@ -25,19 +30,26 @@ microphone ─► silence gate ─► rolling mel + PCEN ─► ONNX model ─�
 - **PCEN** (per-channel energy normalization) instead of raw log-mel dB. PCEN
   divides out a running estimate of the background level, which is what lets
   the detector keep working when music is playing.
-- **ONNX Runtime on one CPU thread.** The model is small; a GPU adds launch
-  latency and keeps itself awake for no gain. GPU is used for *training*.
+- **ONNX Runtime on one CPU thread.** The model is small enough that a GPU is
+  no faster — 0.73 ms per frame on CUDA against 0.75 ms on one CPU thread. GPU
+  is used for *training*, where it saves hours. See [GPU](#gpu).
 
 Cost of running it, measured at the real frame cadence on a 20-core machine
 (`python main.py bench --compare`):
 
 | | % of one core | % of machine |
 |---|---|---|
-| Original configuration | 1214% | 60.7% |
-| Now | 14.9% | 0.75% |
+| Original configuration | 400–1200% | 20–60% |
+| Now, on the CPU | 6–16% | 0.3–0.8% |
+| Now, on CUDA | 6% | 0.3% |
 
-The difference is mostly ONNX Runtime's default thread pool, which spin-waits
-across every core during the 80 ms gap between inferences.
+Between 30x and 60x less, depending on what else the machine is doing.
+
+Almost all of it was ONNX Runtime's default thread pool, which spin-waits
+across every core during the 80 ms gap between inferences. That is also why the
+"before" figure is a wide range: spin-wait time is whatever CPU is going spare,
+so it measures *higher* on an idle machine, not lower. The "now" figures are
+stable because nothing is spinning.
 
 ---
 
@@ -46,10 +58,10 @@ across every core during the 80 ms gap between inferences.
 | Screen | What it is for |
 |---|---|
 | **Listen** | Live score, spectrogram, start/stop, sensitivity, and thumbs up/down on each detection (which labels the clip that caused it). |
-| **Record** | Guided prompt sessions. Works on a phone. The *Music & TV* session is the one that fixes music-triggered false alarms. |
-| **Review data** | Every clip — yours, and any imported from other people. Keyboard review: `space` plays, `1`–`4` label, `←`/`→` move, `u` undoes. |
-| **Train** | Build the dataset, train, and measure. Live loss and AUC charts; everything is cancellable. |
-| **Models** | Every training run is kept as a version. Compare them, activate one, roll back if a new one is worse. |
+| **Record** | **Open mic** (leave it running, judge afterwards) and guided prompt sessions. Works on a phone. |
+| **Review data** | Every clip — yours, and any imported from other people. Browse, or work by **session**. Keyboard review: `space` plays, `1`–`4` label, `←`/`→` move, `u` undoes. |
+| **Train** | Build the dataset, train, and measure. Name each run. Live loss and AUC charts; everything is cancellable. |
+| **Models** | Every training run is kept as a version. Compare, activate, roll back, and **download** any of them as a ZIP that runs elsewhere. |
 | **Share** | Export your data, import someone else's, and build the collector app to send them. |
 | **Settings** | Wake word, thresholds, silence gate, device, webhook, resets. |
 
@@ -84,10 +96,88 @@ A `.pepperpack` is an ordinary ZIP, so it survives email, chat, and USB
 sticks, and can be opened by hand:
 
 ```
-manifest.json    schema version, wake word, contributor, per-clip SHA-256
+manifest.json    schema version, wake word, contributor, sessions,
+                 per-clip SHA-256
 clips/*.wav      16 kHz mono PCM_16
-labels.csv       clip_id, label, tags, prompt, duration, notes
+labels.csv       clip_id, label, tags, prompt, session, duration, notes
 ```
+
+Sessions come across too, namespaced by contributor, so two friends who both
+recorded "music" stay separate.
+
+---
+
+## Sessions
+
+Every sitting at the microphone is a **session**, so a stretch of recording can
+be judged as one thing instead of sixty unrelated clips.
+
+**Open mic** is the mode that matters. It records continuously and cuts the
+stream into six-second clips, uploading each as it goes — so a session that
+ends with a closed laptop still keeps everything up to that point, and memory
+use stays flat however long you run it. Afterwards, one button labels the whole
+session.
+
+That turns the most useful recording you can make into a two-step job: leave
+the mic open with music playing for ten minutes, then press *All of it is
+background*. Guided sessions, live auto-captures, and each imported pack are
+sessions too, so a friend's contribution stays identifiable and can be
+relabelled or discarded in one action.
+
+---
+
+## Taking a model elsewhere
+
+**Models → Download** produces a ZIP that depends on nothing from this project:
+
+```
+model.onnx             the network
+model.frontend.json    how to turn audio into its input
+detect.py              a working microphone detector, and the reference
+utils/, engine/        the real feature extraction code, copied verbatim
+manifest.json          threshold, metrics, provenance
+```
+
+```
+pip install -r requirements.txt
+python detect.py                       # listen on the microphone
+python detect.py --webhook http://...  # POST JSON on each detection
+python detect.py --file recording.wav  # score a file
+```
+
+The front end travels with the model on purpose. A bare `.onnx` fed a plain
+log-mel spectrogram loads cleanly, runs at full speed, and **never fires** — no
+error, no warning. That has already happened once in this project; the bundle
+refuses to build without the spec.
+
+---
+
+## GPU
+
+Training and detection use different stacks — PyTorch and ONNX Runtime — and
+only training benefits from a GPU. They fail independently, which makes the
+broken state confusing: PyTorch happily using CUDA while ONNX Runtime silently
+runs every inference on the processor.
+
+It is silent because ONNX Runtime's CUDA provider is a separate DLL loaded on
+demand. If its dependencies are missing it logs to stderr from native code and
+falls back to CPU **without raising**. Nothing in the application can tell.
+
+The usual cause is a major-version mismatch: `onnxruntime-gpu` 1.23+ is built
+for CUDA 13, 1.19–1.22 for CUDA 12, and there is no compatibility between them.
+PyTorch bundles a complete CUDA runtime in `torch/lib`, so no CUDA Toolkit
+install is needed — the two just have to agree on the major version.
+
+**Settings → Performance** reports training and detection separately, names the
+missing library, and can install the matching build.
+
+| | latency per frame | CPU |
+|---|---|---|
+| CPU, one thread | 0.75 ms | 0.6% of the machine |
+| CUDA | 0.73 ms | 0.2% of the machine |
+
+Both are negligible against an 80 ms budget. CUDA moves the work off the
+processor but keeps the GPU awake for it; on battery, prefer CPU.
 
 ---
 
@@ -144,6 +234,7 @@ payload on every detection, which is how this drives something downstream.
 
 ```
 python main.py ui                      # web interface (what you normally want)
+python main.py ui --listen             # ... and start detecting immediately
 python main.py detect --deploy         # headless, lowest CPU
 python main.py generate                # synthesise speech, then build the dataset
 python main.py generate --dataset-only # rebuild features from existing audio
@@ -179,7 +270,7 @@ something.
 
 ```
 cd ui && npm install && npm run dev      # UI on :5173, proxying the API
-python main.py ui --no-listen            # API on :8765 without opening the mic
+python main.py ui                        # API on :8765; the mic stays closed
 pytest tests/ -q
 ```
 
@@ -187,3 +278,9 @@ pytest tests/ -q
 offline one produce identical features. If that test fails, the model is being
 trained on one distribution and run on another, and accuracy will quietly
 collapse — fix it before anything else.
+
+Two other tests guard failures that are invisible at runtime rather than loud:
+`test_idle_telemetry_carries_the_full_status_shape` (a partial status payload
+once took the entire interface down when you pressed Stop) and
+`test_cuda_provider_loads_without_importing_torch` (GPU inference that only
+worked because something else in the process had already loaded cuDNN).

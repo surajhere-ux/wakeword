@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { api, type Clip, type ClipLabel, type ClipStats } from '@/lib/api'
+import { api, type Clip, type ClipLabel, type ClipStats, type RecordingSession } from '@/lib/api'
 import { clsx, duration, LABEL_STYLES, relativeTime, REVIEW_LABELS } from '@/lib/format'
+import { SessionList } from '@/pages/OpenMic'
 import { Waveform } from '@/components/viz'
 import {
   Badge,
@@ -16,19 +17,27 @@ import {
   useToast,
 } from '@/components/ui'
 
-type Mode = 'review' | 'browse'
+type Mode = 'review' | 'browse' | 'sessions'
 
 const PAGE_SIZE = 40
 
+/** `#/data?session=<id>` deep-links straight into one recording session. */
+function sessionFromHash(): string {
+  const query = window.location.hash.split('?')[1]
+  return query ? (new URLSearchParams(query).get('session') ?? '') : ''
+}
+
 export function DataPage({ collectorMode = false }: { collectorMode?: boolean }) {
   const { notify } = useToast()
-  const [mode, setMode] = useState<Mode>('review')
+  const [mode, setMode] = useState<Mode>(() => (sessionFromHash() ? 'browse' : 'review'))
   const [stats, setStats] = useState<ClipStats | null>(null)
 
   const [filterLabels, setFilterLabels] = useState<string>('unreviewed')
   const [filterContributor, setFilterContributor] = useState<string>('')
   const [filterTag, setFilterTag] = useState<string>('')
+  const [filterSession, setFilterSession] = useState<string>(sessionFromHash)
   const [search, setSearch] = useState('')
+  const [sessions, setSessions] = useState<RecordingSession[]>([])
 
   const [clips, setClips] = useState<Clip[]>([])
   const [total, setTotal] = useState(0)
@@ -47,6 +56,7 @@ export function DataPage({ collectorMode = false }: { collectorMode?: boolean })
         labels: mode === 'review' ? 'unreviewed' : filterLabels,
         contributors: filterContributor || undefined,
         tags: filterTag || undefined,
+        sessions: filterSession || undefined,
         search: search || undefined,
         limit: PAGE_SIZE,
         offset: 0,
@@ -60,10 +70,14 @@ export function DataPage({ collectorMode = false }: { collectorMode?: boolean })
     } finally {
       setLoading(false)
     }
-  }, [mode, filterLabels, filterContributor, filterTag, search, notify])
+  }, [mode, filterLabels, filterContributor, filterTag, filterSession, search, notify])
 
   useEffect(() => {
     loadStats()
+    api.sessions
+      .list()
+      .then((result) => setSessions(result.sessions))
+      .catch(() => undefined)
   }, [loadStats])
 
   useEffect(() => {
@@ -118,6 +132,7 @@ export function DataPage({ collectorMode = false }: { collectorMode?: boolean })
           options={[
             { value: 'review', label: `Review${stats?.unreviewed ? ` (${stats.unreviewed})` : ''}` },
             { value: 'browse', label: 'Browse all' },
+            { value: 'sessions', label: 'Sessions' },
           ]}
         />
         <div className="flex-1" />
@@ -138,7 +153,20 @@ export function DataPage({ collectorMode = false }: { collectorMode?: boolean })
         )}
       </div>
 
-      {mode === 'review' ? (
+      {mode === 'sessions' ? (
+        <Card
+          title="Recording sessions"
+          subtitle="Each sitting at the microphone, grouped so you can judge it in one go"
+        >
+          <SessionList
+            onOpen={(session) => {
+              setFilterSession(session.session_id)
+              setFilterLabels('')
+              setMode('browse')
+            }}
+          />
+        </Card>
+      ) : mode === 'review' ? (
         <ReviewMode
           clips={clips}
           cursor={cursor}
@@ -157,9 +185,23 @@ export function DataPage({ collectorMode = false }: { collectorMode?: boolean })
           stats={stats}
           selected={selected}
           setSelected={setSelected}
-          filters={{ filterLabels, filterContributor, filterTag, search }}
-          setFilters={{ setFilterLabels, setFilterContributor, setFilterTag, setSearch }}
+          sessions={sessions}
+          filters={{ filterLabels, filterContributor, filterTag, filterSession, search }}
+          setFilters={{
+            setFilterLabels,
+            setFilterContributor,
+            setFilterTag,
+            setFilterSession,
+            setSearch,
+          }}
           onLabel={applyLabel}
+          onLabelSession={async (sessionId, label) => {
+            const result = await api.sessions.labelAll(sessionId, label)
+            notify(`${result.updated} clip${result.updated === 1 ? '' : 's'} labelled`, 'success')
+            void loadClips()
+            loadStats()
+            api.sessions.list().then((r) => setSessions(r.sessions)).catch(() => undefined)
+          }}
           onBulk={async (label) => {
             const ids = [...selected]
             if (!ids.length) return
@@ -363,9 +405,11 @@ function BrowseMode({
   stats,
   selected,
   setSelected,
+  sessions,
   filters,
   setFilters,
   onLabel,
+  onLabelSession,
   onBulk,
   onReload,
 }: {
@@ -375,19 +419,23 @@ function BrowseMode({
   stats: ClipStats | null
   selected: Set<string>
   setSelected: (value: Set<string>) => void
+  sessions: RecordingSession[]
   filters: {
     filterLabels: string
     filterContributor: string
     filterTag: string
+    filterSession: string
     search: string
   }
   setFilters: {
     setFilterLabels: (value: string) => void
     setFilterContributor: (value: string) => void
     setFilterTag: (value: string) => void
+    setFilterSession: (value: string) => void
     setSearch: (value: string) => void
   }
   onLabel: (clip: Clip, label: ClipLabel, advance?: boolean) => void
+  onLabelSession: (sessionId: string, label: ClipLabel) => void
   onBulk: (label: ClipLabel) => void
   onReload: () => void
 }) {
@@ -395,11 +443,12 @@ function BrowseMode({
     () => Object.keys(stats?.by_contributor ?? {}),
     [stats],
   )
+  const activeSession = sessions.find((s) => s.session_id === filters.filterSession) ?? null
 
   return (
     <div className="space-y-3">
       <Card padded={false}>
-        <div className="grid gap-2 p-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="grid gap-2 p-3 sm:grid-cols-2 lg:grid-cols-5">
           <Select
             value={filters.filterLabels}
             onChange={(event) => setFilters.setFilterLabels(event.target.value)}
@@ -438,12 +487,48 @@ function BrowseMode({
             )}
           </Select>
 
+          <Select
+            value={filters.filterSession}
+            onChange={(event) => setFilters.setFilterSession(event.target.value)}
+          >
+            <option value="">Any session</option>
+            {sessions.map((session) => (
+              <option key={session.session_id} value={session.session_id}>
+                {session.name} ({session.clip_count})
+              </option>
+            ))}
+          </Select>
+
           <Input
             placeholder="Search prompts and notes…"
             value={filters.search}
             onChange={(event) => setFilters.setSearch(event.target.value)}
           />
         </div>
+
+        {activeSession && (
+          <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border-subtle)] px-3 py-2.5">
+            <span className="text-xs">
+              Showing <strong>{activeSession.name}</strong> — {activeSession.clip_count} clips,{' '}
+              {duration(activeSession.duration_s)}
+            </span>
+            <div className="flex-1" />
+            {activeSession.unreviewed > 0 &&
+              REVIEW_LABELS.map((label) => (
+                <Button
+                  key={label}
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => onLabelSession(activeSession.session_id, label)}
+                >
+                  All {LABEL_STYLES[label].short}
+                </Button>
+              ))}
+            <Button size="sm" variant="ghost" onClick={() => setFilters.setFilterSession('')}>
+              Clear
+            </Button>
+          </div>
+        )}
       </Card>
 
       {selected.size > 0 && (

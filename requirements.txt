@@ -2,9 +2,9 @@
 #
 # Install:  pip install -r requirements.txt
 #
-# PyTorch is pinned to the CUDA 12.1 build. If you install a different CUDA
-# version, onnxruntime-gpu must match it or the GPU provider silently falls
-# back to CPU (see the note under "inference" below).
+# PyTorch is pinned to the CUDA 12.1 build. onnxruntime-gpu must be built for
+# the same CUDA major or the GPU provider silently falls back to CPU -- see the
+# note under "inference" below.
 
 # ---- core ----
 numpy>=1.26,<2.2
@@ -24,16 +24,23 @@ edge-tts>=6.1
 tqdm>=4.66
 
 # ---- inference ----
-# CPU build. It is the right choice for an always-on detector: the model is
-# ~3 MB and runs in a few milliseconds on one thread, while a GPU provider adds
-# launch latency and keeps the GPU awake.
+# CPU is the right default for an always-on detector: the model is ~3 MB and
+# runs in 0.75 ms on one thread against an 80 ms budget.
 #
-# For GPU inference, replace this with a build matching your CUDA runtime --
-# onnxruntime-gpu 1.28 targets CUDA 13, so pairing it with a CUDA 12 PyTorch
-# fails to load cublasLt64_13.dll and silently uses the CPU anyway.
-#   CUDA 12  ->  onnxruntime-gpu==1.20.1
-#   Windows, any GPU  ->  onnxruntime-directml
-onnxruntime>=1.17
+#   pip install onnxruntime>=1.17
+#
+# GPU inference works but is not faster (0.73 ms). If you want it, the ONNX
+# Runtime build MUST target the same CUDA major as the installed PyTorch --
+# there is no compatibility across majors, and a mismatch does not raise: the
+# provider DLL fails to load and every inference silently runs on the CPU.
+#
+#   PyTorch +cu121 (CUDA 12)  ->  onnxruntime-gpu==1.22.0   <- what is pinned
+#   PyTorch +cu13x (CUDA 13)  ->  onnxruntime-gpu>=1.23
+#   Windows, any GPU, no CUDA ->  onnxruntime-directml
+#
+# Settings -> Performance reports which of these is actually in effect and can
+# install the matching build for you.
+onnxruntime-gpu==1.22.0
 onnx>=1.15
 
 # ---- web interface ----
@@ -48,9 +55,13 @@ cryptography>=42.0      # self-signed TLS, required for phone microphone access
 # ---- runtime metrics ----
 psutil>=5.9
 
+# ---- sharing: collector executable ----
+# Without this, "Build collector app" falls back to a portable ZIP that needs
+# Python on the other machine. With it you get a single 34 MB .exe.
+pyinstaller>=6.3
+
 # ---- optional ----
 # webrtcvad-wheels>=2.0.14   # stricter speech gate (vad.use_webrtc)
-# pyinstaller>=6.3           # build the collector as a single .exe
 
 # ---- development ----
 pytest>=8.0

@@ -42,6 +42,16 @@ def hash_audio(audio: np.ndarray) -> str:
     return hashlib.sha256(pcm.tobytes()).hexdigest()
 
 
+def _default_session_name(kind: str) -> str:
+    labels = {
+        "guided": "Prompted session",
+        "continuous": "Open mic session",
+        "live_capture": "While listening",
+        "imported": "Imported session",
+    }
+    return f"{labels.get(kind, 'Session')} — {time.strftime('%d %b %H:%M')}"
+
+
 def rms_dbfs(audio: np.ndarray) -> float:
     """RMS level in dBFS. Returns -120.0 for digital silence."""
     audio = np.asarray(audio, dtype=np.float32)
@@ -306,6 +316,7 @@ class ClipRepository:
         contributors: Optional[Sequence[str]] = None,
         sources: Optional[Sequence[str]] = None,
         candidate_types: Optional[Sequence[str]] = None,
+        sessions: Optional[Sequence[str]] = None,
         tags: Optional[Sequence[str]] = None,
         wake_word: Optional[str] = None,
         source_pack: Optional[str] = None,
@@ -330,6 +341,7 @@ class ClipRepository:
         _in("contributor", contributors)
         _in("source", sources)
         _in("candidate_type", candidate_types)
+        _in("session_id", sessions)
 
         if wake_word:
             where.append("wake_word = ?")
@@ -553,6 +565,152 @@ class ClipRepository:
                 )
                 self._conn.commit()
         return len(gone)
+
+    # -- sessions ----------------------------------------------------------
+
+    def start_session(
+        self,
+        *,
+        session_id: Optional[str] = None,
+        name: str = "",
+        kind: str = "guided",
+        contributor: str = "me",
+        template_id: Optional[str] = None,
+        notes: str = "",
+    ) -> dict:
+        """Open a recording session. Re-opening an existing id just returns it."""
+        session_id = session_id or f"{kind}_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT * FROM sessions WHERE session_id=?", (session_id,)
+            ).fetchone()
+            if existing is not None:
+                # Reopening: clear the end marker so more clips can be added.
+                self._conn.execute(
+                    "UPDATE sessions SET ended_at=NULL WHERE session_id=?", (session_id,)
+                )
+                self._conn.commit()
+                return self.get_session(session_id)
+
+            self._conn.execute(
+                """
+                INSERT INTO sessions
+                    (session_id, name, kind, contributor, wake_word,
+                     template_id, started_at, ended_at, notes)
+                VALUES (?,?,?,?,?,?,?,NULL,?)
+                """,
+                (
+                    session_id,
+                    name or _default_session_name(kind),
+                    kind,
+                    contributor,
+                    self.wake_word,
+                    template_id,
+                    _now(),
+                    notes,
+                ),
+            )
+            self._conn.commit()
+
+        return self.get_session(session_id)
+
+    def end_session(self, session_id: str) -> Optional[dict]:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE sessions SET ended_at=? WHERE session_id=? AND ended_at IS NULL",
+                (_now(), session_id),
+            )
+            self._conn.commit()
+        return self.get_session(session_id)
+
+    def update_session(self, session_id: str, *, name: Optional[str] = None,
+                       notes: Optional[str] = None) -> Optional[dict]:
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE sessions
+                   SET name = COALESCE(?, name), notes = COALESCE(?, notes)
+                 WHERE session_id = ?
+                """,
+                (name, notes, session_id),
+            )
+            self._conn.commit()
+        return self.get_session(session_id)
+
+    def get_session(self, session_id: str) -> Optional[dict]:
+        rows = self.list_sessions(session_id=session_id)
+        return rows[0] if rows else None
+
+    def list_sessions(self, *, session_id: Optional[str] = None,
+                      kinds: Optional[Sequence[str]] = None,
+                      limit: int = 200) -> list[dict]:
+        """Sessions with their clip counts and review progress."""
+        where, params = [], []
+        if session_id:
+            where.append("s.session_id = ?")
+            params.append(session_id)
+        if kinds:
+            where.append(f"s.kind IN ({','.join('?' * len(kinds))})")
+            params.extend(kinds)
+        clause = f" WHERE {' AND '.join(where)}" if where else ""
+
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT s.*,
+                       COUNT(c.clip_id)                                        AS clip_count,
+                       COALESCE(SUM(c.duration_s), 0)                          AS duration_s,
+                       SUM(CASE WHEN c.label='unreviewed' THEN 1 ELSE 0 END)   AS n_unreviewed,
+                       SUM(CASE WHEN c.label='wake_word' THEN 1 ELSE 0 END)    AS n_wake_word,
+                       SUM(CASE WHEN c.label='hard_negative' THEN 1 ELSE 0 END) AS n_hard_negative,
+                       SUM(CASE WHEN c.label='background' THEN 1 ELSE 0 END)   AS n_background,
+                       SUM(CASE WHEN c.label='ignore' THEN 1 ELSE 0 END)       AS n_ignore
+                  FROM sessions s
+                  LEFT JOIN clips c ON c.session_id = s.session_id
+                  {clause}
+              GROUP BY s.session_id
+              ORDER BY s.started_at DESC
+                 LIMIT ?
+                """,
+                (*params, limit),
+            ).fetchall()
+
+        result = []
+        for row in rows:
+            item = dict(row)
+            item["duration_s"] = round(item["duration_s"] or 0.0, 1)
+            item["open"] = item["ended_at"] is None
+            # Counts are prefixed in SQL because `wake_word` is also a column on
+            # sessions; an unprefixed alias silently shadowed the phrase.
+            item["by_label"] = {
+                label: int(item.pop(f"n_{label}") or 0)
+                for label in ("unreviewed", "wake_word", "hard_negative", "background", "ignore")
+            }
+            item["unreviewed"] = item["by_label"]["unreviewed"]
+            result.append(item)
+        return result
+
+    def delete_session(self, session_id: str, *, delete_clips: bool = False) -> dict:
+        """Remove a session. Clips are kept by default and simply unlinked."""
+        clips = self.query(sessions=[session_id], limit=1_000_000)["items"]
+
+        removed = 0
+        if delete_clips:
+            for clip in clips:
+                if self.delete_clip(clip["clip_id"]):
+                    removed += 1
+        else:
+            with self._lock:
+                self._conn.execute(
+                    "UPDATE clips SET session_id='' WHERE session_id=?", (session_id,)
+                )
+
+        with self._lock:
+            self._conn.execute("DELETE FROM sessions WHERE session_id=?", (session_id,))
+            self._conn.commit()
+
+        return {"deleted": True, "clips_deleted": removed, "clips_kept": len(clips) - removed}
 
     # -- packs -------------------------------------------------------------
 

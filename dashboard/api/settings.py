@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import platform
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -141,8 +142,11 @@ def diagnostics():
         info["torch"] = None
 
     # The GPU execution provider being *listed* does not mean it loads.
-    info["gpu_inference_usable"] = _probe_provider("CUDAExecutionProvider", state)
-    info["directml_usable"] = _probe_provider("DmlExecutionProvider", state)
+    from utils.gpu import probe
+
+    model_file = state.models_dir / "wake_word.onnx"
+    info["gpu_inference_usable"] = probe("CUDAExecutionProvider", model_file)
+    info["directml_usable"] = probe("DmlExecutionProvider", model_file)
 
     model = state.models_dir / "wake_word.onnx"
     info["model_present"] = model.exists()
@@ -163,33 +167,66 @@ def diagnostics():
     return jsonify(info)
 
 
-def _probe_provider(provider: str, state) -> dict:
-    """Actually try to create a session on ``provider`` and report the truth."""
-    import onnxruntime as ort
+@bp.get("/gpu")
+def gpu():
+    """Whether the GPU is genuinely usable, separately for training and detection.
 
-    if provider not in ort.get_available_providers():
-        return {"available": False, "usable": False, "reason": "provider not installed"}
+    These are different stacks. PyTorch can be running happily on CUDA while
+    ONNX Runtime silently falls back to the processor, which is exactly the
+    state this reports on.
+    """
+    from utils.gpu import diagnose
 
-    model = state.models_dir / "wake_word.onnx"
-    if not model.exists():
-        return {"available": True, "usable": None, "reason": "no model to test with"}
+    state = get_state()
+    report = diagnose(state.models_dir / "wake_word.onnx")
+    report["configured_provider"] = state.config.get("runtime", {}).get("provider", "cpu")
+    return jsonify(report)
 
-    try:
-        session = ort.InferenceSession(str(model), providers=[provider, "CPUExecutionProvider"])
-        active = session.get_providers()[0]
-        if active == provider:
-            return {"available": True, "usable": True}
-        return {
-            "available": True,
-            "usable": False,
-            "reason": (
-                f"{provider} is installed but failed to load and fell back to "
-                f"{active}. Usually a CUDA/cuDNN version mismatch between "
-                f"onnxruntime-gpu and the installed CUDA runtime."
-            ),
-        }
-    except Exception as exc:
-        return {"available": True, "usable": False, "reason": str(exc)}
+
+@bp.post("/gpu/repair")
+def gpu_repair():
+    """Install the onnxruntime build that matches the installed CUDA.
+
+    Runs as a job because it is a ~215 MB download, and it needs a restart
+    afterwards: the old provider DLLs are already loaded into this process.
+    """
+    from utils.gpu import diagnose
+
+    state = get_state()
+    report = diagnose(state.models_dir / "wake_word.onnx")
+    fix = (report.get("cuda") or {}).get("fix")
+    if not fix:
+        return jsonify({
+            "error": "Nothing to repair — no version mismatch was detected.",
+            "report": report,
+        }), 400
+
+    package = fix["package"]
+
+    def handler(ctx):
+        ctx.log(fix["summary"])
+        ctx.log(f"Installing {package} (~{fix['download_mb']} MB)")
+        ctx.progress(0.1, "download", "Downloading")
+
+        result = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--force-reinstall", package],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        for line in (result.stdout or "").splitlines()[-12:]:
+            ctx.log(line)
+        if result.returncode != 0:
+            raise RuntimeError(
+                (result.stderr or result.stdout or "pip failed").strip()[-800:]
+            )
+
+        ctx.progress(1.0, "done", "Installed")
+        ctx.log("Restart Pepper for this to take effect — the old GPU libraries "
+                "are already loaded into the running process.")
+        return {"package": package, "restart_required": True}
+
+    state.runner.register("gpu_repair", handler)
+    job = state.runner.submit("gpu_repair", "Install matching GPU runtime", exclusive=False)
+    return jsonify(job.to_dict())
 
 
 @bp.post("/reset")

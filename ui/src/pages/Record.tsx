@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, type Prompt, type Template } from '@/lib/api'
 import { clsx, LABEL_STYLES } from '@/lib/format'
 import { AudioRecorder, MicrophoneUnavailable, microphoneSupport } from '@/lib/recorder'
+import { OpenMicSession, SessionList } from '@/pages/OpenMic'
 import { LevelMeter } from '@/components/viz'
 import {
   Badge,
@@ -40,6 +41,7 @@ export function RecordPage({ collectorMode = false }: { collectorMode?: boolean 
     () => localStorage.getItem('pepper.contributor') || '',
   )
   const [active, setActive] = useState<{ template: Template; steps: Step[] } | null>(null)
+  const [openMic, setOpenMic] = useState(false)
 
   const support = microphoneSupport()
 
@@ -54,6 +56,16 @@ export function RecordPage({ collectorMode = false }: { collectorMode?: boolean 
       .catch((error: Error) => notify(error.message, 'error'))
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  if (openMic) {
+    return (
+      <OpenMicSession
+        contributor={contributor || 'me'}
+        collectorMode={collectorMode}
+        onExit={() => setOpenMic(false)}
+      />
+    )
+  }
 
   if (active) {
     return (
@@ -96,8 +108,33 @@ export function RecordPage({ collectorMode = false }: { collectorMode?: boolean 
         </Field>
       </Card>
 
+      <button
+        onClick={() => setOpenMic(true)}
+        className="surface flex w-full items-center gap-4 p-4 text-left transition-colors hover:border-accent-500/50"
+        style={{ boxShadow: 'var(--shadow-card)' }}
+      >
+        <span className="grid size-11 shrink-0 place-items-center rounded-full bg-accent-500 text-white">
+          <svg viewBox="0 0 24 24" className="size-5" fill="currentColor">
+            <circle cx="12" cy="12" r="8" />
+          </svg>
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="flex items-center gap-2">
+            <span className="text-sm font-semibold">Open mic</span>
+            <Badge className="border-accent-500/30 bg-accent-500/15 text-accent-600 dark:text-accent-400">
+              record now, sort later
+            </Badge>
+          </span>
+          <span className="mt-0.5 block text-xs leading-relaxed text-secondary">
+            Leave the microphone running and judge the clips afterwards. This is how you record
+            ten minutes of music or a whole conversation without answering a question every six
+            seconds.
+          </span>
+        </span>
+      </button>
+
       <div>
-        <h2 className="mb-2 px-1 text-sm font-semibold">Choose a session</h2>
+        <h2 className="mb-2 px-1 text-sm font-semibold">Or work through prompts</h2>
         <div className="grid gap-3 sm:grid-cols-2">
           {templates.map((template) => {
             const steps = toSteps(template)
@@ -127,6 +164,11 @@ export function RecordPage({ collectorMode = false }: { collectorMode?: boolean 
             )
           })}
         </div>
+      </div>
+
+      <div>
+        <h2 className="mb-2 px-1 text-sm font-semibold">Earlier sessions</h2>
+        <SessionList compact />
       </div>
 
       <Callout tone="info" title={`Tips for recording “${wakeWord}”`}>
@@ -165,7 +207,7 @@ function RecordingSession({
 }) {
   const { notify } = useToast()
   const recorder = useRef<AudioRecorder>(new AudioRecorder())
-  const sessionId = useRef(`rec_${Date.now()}`)
+  const [sessionId, setSessionId] = useState(() => `rec_${Date.now()}`)
   const stopTimer = useRef<number>()
 
   const [cursor, setCursor] = useState(0)
@@ -202,6 +244,23 @@ function RecordingSession({
     }
   }, [])
 
+  // Register the session up front so these takes are reviewable as a group,
+  // and close it on the way out so it stops showing as still open.
+  useEffect(() => {
+    void api.record
+      .session({
+        session_id: sessionId,
+        kind: 'guided',
+        name: template.name,
+        contributor,
+        template_id: template.id,
+      })
+      .catch(() => undefined)
+    return () => {
+      void api.sessions.end(sessionId).catch(() => undefined)
+    }
+  }, [sessionId, template.id, template.name, contributor])
+
   const upload = useCallback(
     async (blob: Blob, prompt: Prompt) => {
       const form = new FormData()
@@ -209,7 +268,7 @@ function RecordingSession({
       form.append('label', prompt.label)
       form.append('tags', prompt.tags.join(','))
       form.append('prompt', prompt.text)
-      form.append('session_id', sessionId.current)
+      form.append('session_id', sessionId)
       form.append('contributor', contributor)
 
       const result = await api.record.upload(form)
@@ -246,7 +305,7 @@ function RecordingSession({
           label: step.prompt.label,
           tags: step.prompt.tags,
           prompt: step.prompt.text,
-          session_id: sessionId.current,
+          session_id: sessionId,
           contributor,
         })
         if (!result.duplicate) setSaved((count) => count + 1)
@@ -322,7 +381,7 @@ function RecordingSession({
                 onClick={() => {
                   setCursor(0)
                   setSaved(0)
-                  sessionId.current = `rec_${Date.now()}`
+                  setSessionId(`rec_${Date.now()}`)
                 }}
               >
                 Record it again

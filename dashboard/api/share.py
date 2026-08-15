@@ -157,7 +157,8 @@ def download_pack(name: str):
     path = _pack_dir(state) / secure_filename(name)
     if not path.exists():
         return jsonify({"error": "not found"}), 404
-    return send_file(str(path), as_attachment=True, download_name=path.name)
+    # Absolute, because send_file resolves relative paths against dashboard/.
+    return send_file(str(path.resolve()), as_attachment=True, download_name=path.name)
 
 
 @bp.delete("/packs/<path:name>")

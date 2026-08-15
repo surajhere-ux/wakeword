@@ -8,10 +8,14 @@ configurations look 8x apart; at the real duty cycle they are ~68x apart.
 
 Usage:
     python tools/bench_cpu.py [--seconds 20] [--compare] [--flat-out]
+                              [--provider cpu|cuda|directml|config]
 
 ``--compare`` also benchmarks the original configuration (ONNX Runtime
 defaults + full-window librosa mel) so the improvement is measured, not
 assumed.
+
+``--provider`` defaults to ``config``, so the figure reflects what the
+detector is actually set to run on rather than an assumption about it.
 """
 
 from __future__ import annotations
@@ -53,7 +57,27 @@ def synthetic_stream(seconds: float, seed: int = 0):
         yield audio[i:i + CHUNK]
 
 
-def make_session(model_path: str, optimized: bool) -> ort.InferenceSession:
+def resolve_providers(choice: str) -> list[str]:
+    """Provider list for a config-style choice, falling back to CPU."""
+    if choice == "cpu":
+        return ["CPUExecutionProvider"]
+
+    from utils.gpu import register_cuda_libraries
+
+    register_cuda_libraries()
+    available = set(ort.get_available_providers())
+    wanted = {"cuda": "CUDAExecutionProvider", "directml": "DmlExecutionProvider"}.get(choice)
+    if wanted and wanted in available:
+        return [wanted, "CPUExecutionProvider"]
+    if choice == "auto":
+        for name in ("CUDAExecutionProvider", "DmlExecutionProvider"):
+            if name in available:
+                return [name, "CPUExecutionProvider"]
+    return ["CPUExecutionProvider"]
+
+
+def make_session(model_path: str, optimized: bool,
+                 providers: list[str] | None = None) -> ort.InferenceSession:
     opts = ort.SessionOptions()
     if optimized:
         opts.intra_op_num_threads = 1
@@ -63,12 +87,13 @@ def make_session(model_path: str, optimized: bool) -> ort.InferenceSession:
         opts.add_session_config_entry("session.inter_op.allow_spinning", "0")
     # else: ORT defaults -- one intra-op thread per core, spin-wait enabled
     return ort.InferenceSession(model_path, sess_options=opts,
-                                providers=["CPUExecutionProvider"])
+                                providers=providers or ["CPUExecutionProvider"])
 
 
 def run(label: str, model_path: str, spec: dict, optimized: bool,
-        seconds: float, use_vad: bool, realtime: bool = True) -> dict:
-    session = make_session(model_path, optimized)
+        seconds: float, use_vad: bool, realtime: bool = True,
+        providers: list[str] | None = None) -> dict:
+    session = make_session(model_path, optimized, providers)
     input_name = session.get_inputs()[0].name
     extractor = StreamingFeatureExtractor(spec=spec)
     gate = VoiceGate({"vad": {"enabled": use_vad, "min_rms_dbfs": -55.0}}, SR)
@@ -152,6 +177,10 @@ def main() -> None:
     parser.add_argument("--flat-out", action="store_true",
                         help="Process without the 80ms frame gap (understates "
                              "spin-wait cost; useful only for raw throughput)")
+    parser.add_argument("--provider", default="config",
+                        choices=("config", "cpu", "cuda", "directml", "auto"),
+                        help="Execution provider to measure (default: whatever "
+                             "config.yaml is set to)")
     args = parser.parse_args()
     realtime = not args.flat_out
 
@@ -164,27 +193,41 @@ def main() -> None:
 
     spec = load_frontend_spec(Path(model_path).with_suffix(".frontend.json")) or FRONTEND_V1
 
+    choice = args.provider
+    if choice == "config":
+        choice = str(config.get("runtime", {}).get("provider", "cpu")).lower()
+    providers = resolve_providers(choice)
+    fell_back = choice != "cpu" and providers[0] == "CPUExecutionProvider"
+
     print(f"model      : {model_path}")
     print(f"cores      : {psutil.cpu_count(logical=True)} logical")
     print(f"front-end  : v{spec.get('version')} ({spec.get('normalization')})")
+    print(f"provider   : {providers[0]}"
+          + (f"  (asked for {choice}; it did not load)" if fell_back else ""))
     print(f"duration   : {args.seconds}s of synthetic music-like audio")
     print(f"pacing     : {'real time (80ms frame gap)' if realtime else 'flat out'}\n")
 
     runs = []
     if args.compare:
+        # The "before" case is the original configuration, which was CPU-only.
         runs.append(run("BEFORE  ORT defaults + full-window mel, no VAD",
                         model_path, FRONTEND_V1, optimized=False,
-                        seconds=args.seconds, use_vad=False, realtime=realtime))
-        runs.append(run("AFTER   this model's front-end (v%s)" % spec.get("version"),
+                        seconds=args.seconds, use_vad=False, realtime=realtime,
+                        providers=["CPUExecutionProvider"]))
+        runs.append(run("AFTER   1 thread, no spin, incremental mel + VAD",
                         model_path, spec, optimized=True,
-                        seconds=args.seconds, use_vad=True, realtime=realtime))
-        runs.append(run("AFTER   incremental front-end (v2, once retrained)",
-                        model_path, FRONTEND_V2, optimized=True,
-                        seconds=args.seconds, use_vad=True, realtime=realtime))
+                        seconds=args.seconds, use_vad=True, realtime=realtime,
+                        providers=providers))
+        if providers[0] != "CPUExecutionProvider":
+            runs.append(run("AFTER   same, forced onto the CPU",
+                            model_path, spec, optimized=True,
+                            seconds=args.seconds, use_vad=True, realtime=realtime,
+                            providers=["CPUExecutionProvider"]))
     else:
         runs.append(run("AFTER   1 thread, no spin, incremental mel + VAD",
                         model_path, spec, optimized=True,
-                        seconds=args.seconds, use_vad=True, realtime=realtime))
+                        seconds=args.seconds, use_vad=True, realtime=realtime,
+                        providers=providers))
 
     width = max(len(r["label"]) for r in runs)
     header = (f"{'configuration'.ljust(width)}   {'% 1 core':>9} {'% machine':>10} "
@@ -197,9 +240,23 @@ def main() -> None:
               f"{r['inference_ms_avg']:>9}")
 
     if len(runs) > 1:
-        before, after = runs[0]["cpu_percent_of_one_core"], runs[-1]["cpu_percent_of_one_core"]
-        if after > 0:
-            print(f"\nCPU reduction: {before / after:.1f}x  ({before}% -> {after}% of one core)")
+        # Against the configuration actually in use (runs[1]). A forced-CPU row
+        # is a reference point, not the result.
+        before, after = runs[0], runs[1]
+        if after["cpu_percent_of_one_core"] > 0:
+            ratio = before["cpu_percent_of_one_core"] / after["cpu_percent_of_one_core"]
+            print(
+                f"\nCPU reduction: {ratio:.1f}x  "
+                f"({before['cpu_percent_of_one_core']}% -> "
+                f"{after['cpu_percent_of_one_core']}% of one core, "
+                f"{before['cpu_percent_of_machine']}% -> "
+                f"{after['cpu_percent_of_machine']}% of this machine)"
+            )
+        # The "before" figure is spin-wait CPU, so it depends on how busy the
+        # machine already is. On an otherwise idle machine it measures far
+        # higher than it does under load; treat it as a floor, not a ceiling.
+        print("Note: the BEFORE figure is spin-wait time and varies with system "
+              "load - it measures higher on an idle machine.")
 
 
 if __name__ == "__main__":

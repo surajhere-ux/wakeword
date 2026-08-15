@@ -30,7 +30,9 @@ from utils.logger import get_logger
 
 logger = get_logger("sharing.pack")
 
-SCHEMA_VERSION = 1
+#: v2 adds session grouping. v1 packs still import -- their clips simply have
+#: no session, exactly as before.
+SCHEMA_VERSION = 2
 PACK_SUFFIX = ".pepperpack"
 MANIFEST_NAME = "manifest.json"
 LABELS_NAME = "labels.csv"
@@ -38,8 +40,8 @@ CLIPS_DIR = "clips"
 
 CSV_FIELDS = (
     "clip_id", "label", "tags", "prompt", "candidate_type", "source",
-    "contributor", "speaker_id", "recorded_at", "duration_s", "sample_rate",
-    "rms_dbfs", "content_hash", "notes",
+    "contributor", "speaker_id", "session_id", "recorded_at", "duration_s",
+    "sample_rate", "rms_dbfs", "content_hash", "notes",
 )
 
 
@@ -127,6 +129,7 @@ def export_pack(
             "missing_files": missing,
             "note": note,
             "label_counts": _count(clips, "label"),
+            "sessions": _sessions_for(repo, clips),
             "clips": entries,
         }
         archive.writestr(MANIFEST_NAME, json.dumps(manifest, indent=2))
@@ -144,6 +147,31 @@ def export_pack(
         "size_mb": round(size_mb, 2),
         "label_counts": manifest["label_counts"],
     }
+
+
+def _sessions_for(repo: ClipRepository, clips: Iterable[dict]) -> list[dict]:
+    """Session rows for whatever the packed clips belong to.
+
+    Without this a contributor's recordings arrive as one undifferentiated
+    heap; with it, "Alex's music session" is still one thing you can label or
+    discard in a single action.
+    """
+    wanted = {c.get("session_id") for c in clips if c.get("session_id")}
+    if not wanted:
+        return []
+
+    return [
+        {
+            "session_id": row["session_id"],
+            "name": row.get("name"),
+            "kind": row.get("kind"),
+            "started_at": row.get("started_at"),
+            "ended_at": row.get("ended_at"),
+            "notes": row.get("notes"),
+        }
+        for row in repo.list_sessions(limit=1000)
+        if row["session_id"] in wanted
+    ]
 
 
 def _count(clips: Iterable[dict], key: str) -> dict:
@@ -226,6 +254,11 @@ def import_pack(
     if ctx:
         ctx.log(f"Importing {manifest.get('clip_count', '?')} clips from {contributor}")
 
+    # Session ids are only unique within the machine that made them, so they
+    # are namespaced by pack on the way in. Two friends who both recorded a
+    # "music" session keep two separate sessions here.
+    session_map = _import_sessions(repo, manifest, contributor)
+
     with zipfile.ZipFile(pack_path) as archive:
         rows = _read_labels(archive)
         total = max(len(rows), 1)
@@ -279,6 +312,7 @@ def import_pack(
                 tags=[t for t in (row.get("tags") or "").split("|") if t],
                 prompt=row.get("prompt"),
                 speaker_id=row.get("speaker_id") or contributor,
+                session_id=session_map.get(row.get("session_id") or "", ""),
                 sample_rate=int(sample_rate),
                 recorded_at=row.get("recorded_at"),
                 content_hash=digest,
@@ -326,6 +360,29 @@ def import_pack(
         )
     logger.info("Pack import: %s", result)
     return result
+
+
+def _import_sessions(repo: ClipRepository, manifest: dict, contributor: str) -> dict:
+    """Recreate the pack's sessions locally. Returns old id -> new id."""
+    pack_id = (manifest.get("pack_id") or "pack")[:8]
+    mapping: dict[str, str] = {}
+
+    for session in manifest.get("sessions") or []:
+        old = session.get("session_id")
+        if not old:
+            continue
+        new = f"{contributor}-{pack_id}-{old}"[:120]
+        repo.start_session(
+            session_id=new,
+            name=f"{session.get('name') or 'Session'} · {contributor}",
+            kind="imported",
+            contributor=contributor,
+            notes=session.get("notes") or "",
+        )
+        repo.end_session(new)
+        mapping[old] = new
+
+    return mapping
 
 
 def _read_labels(archive: zipfile.ZipFile) -> list[dict]:

@@ -21,7 +21,7 @@ from utils.logger import get_logger
 
 logger = get_logger("data_store.schema")
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # ---------------------------------------------------------------------------
 # Label vocabulary
@@ -72,7 +72,17 @@ CANDIDATE_TYPES = (
     "near_miss",          # Scored high but did not fire
     "background_sample",  # Random ambient sample
     "prompted",           # Guided recording session
+    "continuous",         # Segment of an open-mic session, reviewed afterwards
     "imported",           # Came from a contributor pack
+)
+
+#: What a recording session was for. Sessions group clips so a whole sitting
+#: can be reviewed, renamed, exported or thrown away as one thing.
+SESSION_KINDS = (
+    "guided",         # Worked through prompts
+    "continuous",     # Open mic, everything kept for review afterwards
+    "live_capture",   # Auto-captured by the detector while listening
+    "imported",       # Arrived inside a contributor pack
 )
 
 #: v1 (label, candidate_type) -> v2 label. Confirmed with the project owner:
@@ -159,6 +169,8 @@ _INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_clips_recorded ON clips(recorded_at)",
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_clips_hash ON clips(content_hash)"
     " WHERE content_hash IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_clips_session ON clips(session_id)",
+    "CREATE INDEX IF NOT EXISTS idx_sessions_started ON sessions(started_at)",
 )
 
 _META_DDL = """
@@ -178,6 +190,20 @@ CREATE TABLE IF NOT EXISTS label_history (
     new_tags   TEXT,
     changed_at TEXT NOT NULL,
     batch_id   TEXT
+)
+"""
+
+_SESSIONS_DDL = """
+CREATE TABLE IF NOT EXISTS sessions (
+    session_id  TEXT PRIMARY KEY,
+    name        TEXT,
+    kind        TEXT NOT NULL DEFAULT 'guided',
+    contributor TEXT,
+    wake_word   TEXT,
+    template_id TEXT,
+    started_at  TEXT,
+    ended_at    TEXT,
+    notes       TEXT
 )
 """
 
@@ -243,6 +269,7 @@ def ensure_schema(db_path: str | Path, wake_word: str = "pepper") -> dict:
         conn.execute(_META_DDL)
         conn.execute(_HISTORY_DDL)
         conn.execute(_PACKS_DDL)
+        conn.execute(_SESSIONS_DDL)
 
         if version == 0:
             conn.execute(_CLIPS_DDL)
@@ -252,8 +279,14 @@ def ensure_schema(db_path: str | Path, wake_word: str = "pepper") -> dict:
             summary["migrated_rows"] = _migrate_v1_to_v2(conn, wake_word)
 
         else:
-            # Already v2 -- make sure the table exists (fresh file edge case).
+            # Already v2 or later -- make sure the table exists (fresh file edge case).
             conn.execute(_CLIPS_DDL)
+
+        if version and version < 3:
+            # v3 only adds the sessions table (created above). Clips recorded
+            # before it existed still carry a session_id, so adopt those rather
+            # than leaving a page full of clips that belong to no session.
+            summary["adopted_sessions"] = _adopt_existing_sessions(conn, wake_word)
 
         for stmt in _INDEXES:
             conn.execute(stmt)
@@ -351,6 +384,48 @@ def _migrate_v1_to_v2(conn: sqlite3.Connection, wake_word: str) -> int:
     conn.commit()
     logger.info("Migrated %d clips. New label distribution: %s", migrated, counts)
     return migrated
+
+
+def _adopt_existing_sessions(conn: sqlite3.Connection, wake_word: str) -> int:
+    """Create a session row for every session_id already present on clips."""
+    rows = conn.execute(
+        """
+        SELECT session_id,
+               COALESCE(MAX(contributor), 'me')      AS contributor,
+               MIN(recorded_at)                      AS started_at,
+               MAX(recorded_at)                      AS ended_at,
+               MAX(candidate_type)                   AS candidate_type
+          FROM clips
+         WHERE session_id IS NOT NULL AND session_id != ''
+      GROUP BY session_id
+        """
+    ).fetchall()
+
+    adopted = 0
+    for row in rows:
+        kind = "guided" if row["candidate_type"] == "prompted" else "live_capture"
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO sessions
+                (session_id, name, kind, contributor, wake_word, started_at, ended_at, notes)
+            VALUES (?,?,?,?,?,?,?,?)
+            """,
+            (
+                row["session_id"],
+                f"Recorded {(row['started_at'] or '')[:10]}".strip(),
+                kind,
+                row["contributor"],
+                wake_word,
+                row["started_at"],
+                row["ended_at"],
+                "Recovered from clips recorded before sessions were tracked",
+            ),
+        )
+        adopted += 1
+
+    if adopted:
+        logger.info("Adopted %d existing recording sessions", adopted)
+    return adopted
 
 
 def get_meta(conn: sqlite3.Connection, key: str, default: str | None = None):

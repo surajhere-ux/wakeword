@@ -21,6 +21,122 @@ import {
 
 type Theme = 'light' | 'dark' | 'system'
 
+/**
+ * The GPU story, told honestly.
+ *
+ * Training and detection use completely separate stacks: PyTorch for one, ONNX
+ * Runtime for the other. PyTorch can be running happily on CUDA while ONNX
+ * Runtime silently falls back to the processor because its provider DLL could
+ * not find a matching CUDA runtime. "GPU is not available" is the wrong thing
+ * to say in that state, and it is the state this machine was in.
+ */
+function GpuStatus({ provider }: { provider: string }) {
+  const { notify } = useToast()
+  const report = useAsync(() => api.settings.gpu())
+  const [repairing, setRepairing] = useState(false)
+
+  const data = report.data
+  if (report.loading || !data) return null
+
+  const fix = data.cuda?.fix
+  const wantsGpu = provider !== 'cpu'
+
+  return (
+    <div className="mt-3 space-y-2">
+      <div className="surface-sunken rounded-xl p-3">
+        <div className="flex flex-wrap gap-x-6 gap-y-1.5 text-xs">
+          <StatusLine
+            label="Training"
+            ok={data.training_uses_gpu}
+            value={
+              data.training_uses_gpu
+                ? (data.torch?.device ?? 'GPU')
+                : 'processor'
+            }
+          />
+          <StatusLine
+            label="Detection"
+            ok={data.inference_gpu_usable}
+            value={data.inference_gpu_usable ? 'GPU available' : 'processor'}
+            neutral={!wantsGpu}
+          />
+        </div>
+        {data.advice && (
+          <p className="mt-2 text-[11px] leading-relaxed text-secondary">{data.advice}</p>
+        )}
+      </div>
+
+      {wantsGpu && !data.inference_gpu_usable && (
+        <Callout
+          tone={fix ? 'warn' : 'info'}
+          title="Detection is running on the processor"
+          action={
+            fix ? (
+              <Button
+                size="sm"
+                variant="secondary"
+                loading={repairing}
+                onClick={async () => {
+                  setRepairing(true)
+                  try {
+                    await api.settings.repairGpu()
+                    notify(
+                      'Downloading the matching GPU runtime — watch the Train page for progress, then restart Pepper.',
+                      'info',
+                    )
+                  } catch (error) {
+                    notify((error as Error).message, 'error')
+                  } finally {
+                    setRepairing(false)
+                  }
+                }}
+              >
+                Fix it ({fix.download_mb} MB)
+              </Button>
+            ) : undefined
+          }
+        >
+          {data.cuda?.reason}
+          {fix && <div className="mt-1.5 text-[11px] opacity-90">{fix.summary}</div>}
+        </Callout>
+      )}
+
+      <p className="text-[11px] leading-relaxed text-muted">
+        onnxruntime {data.onnxruntime.version ?? '—'}
+        {data.onnxruntime.expects_cuda_major
+          ? ` (built for CUDA ${data.onnxruntime.expects_cuda_major})`
+          : ''}
+        {data.torch ? ` · torch ${data.torch.version}` : ''}
+      </p>
+    </div>
+  )
+}
+
+function StatusLine({
+  label,
+  ok,
+  value,
+  neutral,
+}: {
+  label: string
+  ok: boolean
+  value: string
+  neutral?: boolean
+}) {
+  return (
+    <span className="flex items-center gap-1.5">
+      <span
+        className={clsx(
+          'size-2 rounded-full',
+          neutral ? 'bg-ink-400' : ok ? 'bg-emerald-500' : 'bg-amber-500',
+        )}
+      />
+      <span className="text-muted">{label}</span>
+      <span className="font-medium">{value}</span>
+    </span>
+  )
+}
+
 export function SettingsPage({ onWakeWordChanged }: { onWakeWordChanged: () => void }) {
   const { notify } = useToast()
   const settings = useAsync(() => api.settings.read())
@@ -192,7 +308,7 @@ export function SettingsPage({ onWakeWordChanged }: { onWakeWordChanged: () => v
       <Card title="Performance">
         <Field
           label="Inference device"
-          hint="CPU is the right choice here. The model is small, and a GPU adds launch latency and keeps itself awake for no benefit. Change this only if you have a reason to."
+          hint="CPU is the right choice here. The model is small enough that a GPU is no faster, and it keeps the GPU awake to do nothing."
         >
           <Select
             value={config.runtime.provider}
@@ -205,12 +321,7 @@ export function SettingsPage({ onWakeWordChanged }: { onWakeWordChanged: () => v
           </Select>
         </Field>
 
-        {diagnostics.data?.gpu_inference_usable?.usable === false &&
-          config.runtime.provider !== 'cpu' && (
-            <Callout tone="warn" title="GPU inference is not available">
-              {diagnostics.data.gpu_inference_usable.reason}
-            </Callout>
-          )}
+        <GpuStatus provider={config.runtime.provider} />
 
         <div className="mt-3">
           <Toggle

@@ -108,6 +108,9 @@ class WakeWordDetector:
         self._session: Optional[ort.InferenceSession] = None
         self._input_name: Optional[str] = None
         self._provider: str = "not loaded"
+        #: Set when a requested GPU provider silently fell back to CPU, so the
+        #: UI can say why instead of just showing "CPUExecutionProvider".
+        self._provider_fallback: Optional[dict] = None
         self._output_is_probability = True
 
         if ww.get("use_optimal_threshold", True):
@@ -216,6 +219,14 @@ class WakeWordDetector:
         choice = str(self.config.get("runtime", {}).get("provider", "cpu")).lower()
         available = set(ort.get_available_providers())
 
+        if choice != "cpu":
+            # The GPU provider DLLs are loaded lazily and fail silently if their
+            # CUDA libraries are not on the search path. Point the loader at the
+            # ones PyTorch already ships before the session is created.
+            from utils.gpu import register_cuda_libraries
+
+            register_cuda_libraries()
+
         if choice == "cuda" and "CUDAExecutionProvider" in available:
             return ["CUDAExecutionProvider", "CPUExecutionProvider"]
         if choice == "directml" and "DmlExecutionProvider" in available:
@@ -245,10 +256,20 @@ class WakeWordDetector:
         active = self._session.get_providers()
         self._provider = active[0]
         requested = self._providers()[0]
+        self._provider_fallback = None
         if requested != self._provider:
+            from utils.gpu import probe
+
+            detail = probe(requested, self._model_path)
+            self._provider_fallback = {
+                "requested": requested,
+                "active": self._provider,
+                "reason": detail.get("reason"),
+                "fix": detail.get("fix"),
+            }
             logger.warning(
-                "%s was requested but is not usable; running on %s",
-                requested, self._provider,
+                "%s was requested but is not usable; running on %s. %s",
+                requested, self._provider, detail.get("reason", ""),
             )
         logger.info("Model ready (provider: %s)", self._provider)
 
@@ -567,6 +588,7 @@ class WakeWordDetector:
             "frames_skipped": self._frames_skipped,
             "uptime_s": round(time.time() - self._started_at, 1) if self._running else 0.0,
             "provider": self._provider,
+            "provider_fallback": self._provider_fallback,
             "frontend_version": self._spec.get("version"),
             "model_path": self._model_path,
             "deploy_mode": self.deploy_mode,

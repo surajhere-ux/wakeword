@@ -88,8 +88,16 @@ export interface LiveStatus {
     min_rms_dbfs: number
   }
   cpu_percent?: number | null
-  detections: { total_detections: number; false_positives: number; fp_rate: number }
-  recent_detections: DetectionEvent[]
+  provider_fallback?: {
+    requested: string
+    active: string
+    reason: string | null
+    fix: { summary: string; command: string; package: string } | null
+  } | null
+  // Optional on purpose: an idle tick is still a full payload, but typing these
+  // as guaranteed is what let a partial one blank the whole interface.
+  detections?: { total_detections: number; false_positives: number; fp_rate: number }
+  recent_detections?: DetectionEvent[]
   mel?: number[][]
 }
 
@@ -162,6 +170,25 @@ export interface Template {
   description: string
   recommended: boolean
   prompts: Prompt[]
+}
+
+export type SessionKind = 'guided' | 'continuous' | 'live_capture' | 'imported'
+
+export interface RecordingSession {
+  session_id: string
+  name: string
+  kind: SessionKind
+  contributor: string
+  wake_word: string
+  template_id: string | null
+  started_at: string
+  ended_at: string | null
+  notes: string
+  open: boolean
+  clip_count: number
+  duration_s: number
+  unreviewed: number
+  by_label: Record<ClipLabel, number>
 }
 
 export interface Job {
@@ -254,6 +281,32 @@ export interface PackSummary {
   error?: string
 }
 
+export interface ProviderProbe {
+  available: boolean
+  usable: boolean | null
+  reason?: string
+  missing_library?: string | null
+  fix?: { summary: string; command: string; package: string; download_mb: number } | null
+}
+
+export interface GpuReport {
+  platform: string
+  onnxruntime: {
+    installed: boolean
+    version?: string
+    expects_cuda_major?: number | null
+    has_cuda_provider?: boolean
+  }
+  torch: { version: string; cuda_available: boolean; device: string | null } | null
+  torch_cuda_major: number | null
+  cuda: ProviderProbe
+  directml: ProviderProbe
+  training_uses_gpu: boolean
+  inference_gpu_usable: boolean
+  advice: string
+  configured_provider: string
+}
+
 export interface CollectorStatus {
   pyinstaller_installed: boolean
   ui_built: boolean
@@ -328,11 +381,13 @@ export const api = {
       get<{ wake_word: string; templates: Template[]; contributor: string }>(
         '/api/record/templates',
       ),
-    session: (sessionId?: string, contributor?: string) =>
-      post<{ session_id: string }>('/api/record/session', {
-        session_id: sessionId,
-        contributor,
-      }),
+    session: (body: {
+      session_id?: string
+      contributor?: string
+      name?: string
+      kind?: SessionKind
+      template_id?: string
+    }) => post<RecordingSession>('/api/record/session', body),
     upload: (form: FormData) =>
       request<{ clip_id: string | null; duplicate?: boolean; duration_s?: number }>(
         '/api/record/upload',
@@ -341,6 +396,27 @@ export const api = {
     serverMic: (body: Record<string, unknown>) =>
       post<{ clip_id?: string; duplicate?: boolean; error?: string }>('/api/record/server-mic', body),
     collectionMode: (body: Record<string, unknown>) => post('/api/record/collection-mode', body),
+  },
+
+  sessions: {
+    list: (kinds?: SessionKind[]) =>
+      get<{ sessions: RecordingSession[]; kinds: SessionKind[] }>(
+        `/api/sessions${kinds?.length ? `?kinds=${kinds.join(',')}` : ''}`,
+      ),
+    create: (body: { name?: string; kind?: SessionKind; contributor?: string }) =>
+      post<RecordingSession>('/api/sessions', body),
+    end: (id: string) => post<RecordingSession>(`/api/sessions/${id}/end`),
+    rename: (id: string, name: string) =>
+      patch<RecordingSession>(`/api/sessions/${id}`, { name }),
+    labelAll: (id: string, label: ClipLabel, onlyUnreviewed = true) =>
+      post<{ updated: number; session: RecordingSession }>(`/api/sessions/${id}/label-all`, {
+        label,
+        only_unreviewed: onlyUnreviewed,
+      }),
+    remove: (id: string, deleteClips = false) =>
+      del<{ clips_deleted: number; clips_kept: number }>(
+        `/api/sessions/${id}?delete_clips=${deleteClips}`,
+      ),
   },
 
   train: {
@@ -383,6 +459,7 @@ export const api = {
       post<{ threshold: number }>('/api/models/threshold/apply', { threshold }),
     plotUrl: (name: string, version?: string) =>
       `/api/models/plots/${name}${version ? `?version=${version}` : ''}`,
+    downloadUrl: (id: string) => `/api/models/${id}/download`,
   },
 
   share: {
@@ -417,6 +494,8 @@ export const api = {
         note: string
       }>('/api/settings/wake-word', { phrase, archive }),
     diagnostics: () => get<Record<string, any>>('/api/settings/diagnostics'),
+    gpu: () => get<GpuReport>('/api/settings/gpu'),
+    repairGpu: () => post<Job>('/api/settings/gpu/repair'),
     reset: (what: string, confirm = false) =>
       post<Record<string, unknown>>('/api/settings/reset', { what, confirm }),
   },

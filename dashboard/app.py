@@ -145,15 +145,21 @@ class TelemetryPusher:
                 continue
 
             detector = self.state.detector
-            if not detector._running:
-                self.socketio.emit("frame", {"is_running": False})
-                continue
-
             payload = detector.get_status()
-            tick += 1
-            if tick % spectrogram_every == 0:
-                # Reuses the mel already computed for inference.
-                payload["mel"] = detector.get_spectrogram(max_frames=48)
+
+            if payload["is_running"]:
+                tick += 1
+                if tick % spectrogram_every == 0:
+                    # Reuses the mel already computed for inference.
+                    payload["mel"] = detector.get_spectrogram(max_frames=48)
+            else:
+                # An idle tick still sends the *whole* status shape. Emitting a
+                # partial payload here meant every consumer had to guard every
+                # field, and one that did not -- the session counters on the
+                # Live page -- threw on the first tick after Stop and took the
+                # entire interface down with it.
+                idle_interval = max(interval, 1.0)
+                self._stop.wait(idle_interval - interval)
 
             self.socketio.emit("frame", payload)
 
@@ -191,7 +197,14 @@ def _bridge_jobs(socketio: SocketIO, state: AppState) -> None:
 
 
 def run_dashboard(config_path: str = "config.yaml", model_path: Optional[str] = None,
-                  autostart: bool = True, open_browser: bool = False) -> None:
+                  autostart: bool = False, open_browser: bool = False) -> None:
+    """Serve the interface.
+
+    The detector does **not** start on its own. Opening a window should not
+    switch on your microphone, and starting a training run or a recording
+    session while something already holds the microphone fails in confusing
+    ways. Press Start on the Listen page, or pass ``--listen``.
+    """
     app, socketio, state = create_app(config_path, model_path)
 
     server = state.config["server"]
@@ -213,7 +226,7 @@ def run_dashboard(config_path: str = "config.yaml", model_path: Optional[str] = 
         except Exception:
             logger.exception("Detector failed to start")
 
-    _print_banner(port, use_https)
+    _print_banner(port, use_https, listening=autostart)
 
     if open_browser:
         import webbrowser
@@ -233,7 +246,7 @@ def run_dashboard(config_path: str = "config.yaml", model_path: Optional[str] = 
         state.shutdown()
 
 
-def _print_banner(port: int, https: bool) -> None:
+def _print_banner(port: int, https: bool, listening: bool = False) -> None:
     from sharing.netinfo import server_urls
 
     urls = server_urls(port, https)
@@ -241,6 +254,12 @@ def _print_banner(port: int, https: bool) -> None:
     logger.info("  Pepper is running")
     logger.info("    on this computer : %s", urls["local"])
     logger.info("    on your phone    : %s", urls["lan"])
+    logger.info("")
+    if listening:
+        logger.info("  The microphone is on (--listen).")
+    else:
+        logger.info("  The microphone is off. Press Start on the Listen page to")
+        logger.info("  begin detecting, or start a recording session first.")
     if urls["microphone_warning"]:
         logger.info("")
         logger.info("  Note: %s", urls["microphone_warning"])
