@@ -96,7 +96,16 @@ data_generation:
   hard_negatives_per_voice: 12
   hard_negative_augmentations: 10
   target_duration_s: 1.5
+  reverb_probability: 0.35    # Room acoustics, from a cached impulse-response bank
   noise_snr_range: [0, 20]
+
+  # Total dataset size, and how many worker processes build it.
+  # Augmentation counts are derived from these plus target_neg_pos_ratio,
+  # rather than being fixed per class -- fixing them per class is what
+  # produced a training set that was 62% positive.
+  max_samples: 70000
+  max_augmentations_per_source: 40   # Stops a handful of clips becoming hundreds of near-copies
+  workers: "auto"
   pitch_shift_range: [-2, 2]
   speed_range: [0.85, 1.15]
   gain_range: [-6, 6]

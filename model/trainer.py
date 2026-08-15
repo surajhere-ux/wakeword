@@ -82,6 +82,15 @@ class WakeWordTrainer:
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.use_amp = bool(self.train_cfg.get("use_amp", True)) and self.device.type == "cuda"
 
+        # bfloat16 where the GPU supports it. float16 has a max of 65504, and
+        # the 5120-wide projection after the conv stack overflows it -- the
+        # first run of this model produced NaN losses from epoch one. bfloat16
+        # has float32's exponent range, so it cannot overflow here, and it
+        # needs no gradient scaler.
+        self.amp_dtype = torch.float16
+        if self.use_amp and torch.cuda.is_bf16_supported():
+            self.amp_dtype = torch.bfloat16
+
         # The global BLAS limit is right for inference and dataset building;
         # CPU training genuinely benefits from more threads.
         torch_threads()
@@ -163,7 +172,14 @@ class WakeWordTrainer:
             factor=float(self.train_cfg["lr_factor"]),
             patience=int(self.train_cfg["lr_patience"]),
         )
-        scaler = torch.amp.GradScaler("cuda", enabled=self.use_amp)
+        # A gradient scaler exists only to keep float16 gradients out of
+        # subnormal range; bfloat16 does not need one.
+        scaler = torch.amp.GradScaler(
+            "cuda", enabled=self.use_amp and self.amp_dtype is torch.float16
+        )
+
+        if ctx and self.use_amp:
+            ctx.log(f"Mixed precision: {str(self.amp_dtype).replace('torch.', '')}")
 
         epochs = int(self.train_cfg["epochs"])
         patience_limit = int(self.train_cfg["early_stop_patience"])
@@ -261,6 +277,7 @@ class WakeWordTrainer:
 
         total_loss = 0.0
         n = 0
+        skipped = 0
         preds: list[np.ndarray] = []
         targets: list[np.ndarray] = []
 
@@ -272,9 +289,15 @@ class WakeWordTrainer:
             y = y.to(self.device, non_blocking=True)
 
             with torch.set_grad_enabled(training):
-                with torch.amp.autocast("cuda", enabled=self.use_amp):
+                with torch.amp.autocast("cuda", enabled=self.use_amp, dtype=self.amp_dtype):
                     logits = model(x)
                     loss = criterion(logits, y)
+
+                # One bad batch would otherwise poison every reported metric
+                # for the rest of the run, and the weights with it.
+                if not torch.isfinite(loss):
+                    skipped += 1
+                    continue
 
                 if training:
                     optimizer.zero_grad(set_to_none=True)
@@ -288,6 +311,15 @@ class WakeWordTrainer:
             n += x.size(0)
             preds.append(torch.sigmoid(logits.detach().float()).cpu().numpy())
             targets.append(y.detach().cpu().numpy())
+
+        if skipped:
+            message = f"Skipped {skipped} batches with a non-finite loss"
+            logger.warning(message)
+            if ctx:
+                ctx.log(message)
+
+        if not preds:
+            raise RuntimeError("Every batch produced a non-finite loss; training cannot proceed")
 
         y_pred = np.concatenate(preds).ravel()
         y_true = np.concatenate(targets).ravel()

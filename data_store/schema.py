@@ -36,6 +36,15 @@ LABELS = (
     "unreviewed",     # Not yet judged. Excluded.
 )
 
+#: What each label means, shown in the review UI so nobody has to guess.
+LABEL_HELP = {
+    "wake_word": "Someone says the wake word. Trains as a positive.",
+    "hard_negative": "Speech or a sound that is NOT the wake word.",
+    "background": "Music, TV, or room tone. Also used as noise for augmentation.",
+    "ignore": "Unusable — clipped, empty, or the wrong wake word.",
+    "unreviewed": "Not judged yet.",
+}
+
 #: Training target for each label. ``None`` means "exclude from the dataset".
 LABEL_TO_TARGET = {
     "wake_word": 1,

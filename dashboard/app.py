@@ -16,7 +16,7 @@ from typing import Optional
 from flask import Flask, jsonify, send_from_directory
 from flask_socketio import SocketIO
 
-from dashboard.api import ALL_BLUEPRINTS
+from dashboard.api import all_blueprints
 from dashboard.state import AppState, init_state
 from utils.logger import get_logger
 
@@ -41,7 +41,7 @@ def create_app(config_path: str = "config.yaml", model_path: Optional[str] = Non
     )
     state.socketio = socketio
 
-    for blueprint in ALL_BLUEPRINTS:
+    for blueprint in all_blueprints():
         app.register_blueprint(blueprint)
 
     _register_frontend(app)

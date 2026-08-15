@@ -90,7 +90,7 @@ def create_collector_app(wake_word: str = "pepper", contributor: str = "") -> Fl
 
     @app.get("/api/record/templates")
     def templates():
-        from dashboard.api.record import build_templates
+        from data_store import build_templates
 
         return jsonify({
             "wake_word": wake_word,
@@ -165,9 +165,14 @@ def create_collector_app(wake_word: str = "pepper", contributor: str = "") -> Fl
 
     @app.get("/api/data/vocabulary")
     def vocabulary():
-        from dashboard.api.data import vocabulary as shared
+        from data_store import CANDIDATE_TYPES, LABEL_HELP, LABELS, TAGS
 
-        return shared()
+        return jsonify({
+            "labels": list(LABELS),
+            "tags": list(TAGS),
+            "candidate_types": list(CANDIDATE_TYPES),
+            "label_help": LABEL_HELP,
+        })
 
     @app.get("/api/data/clips")
     def clips():

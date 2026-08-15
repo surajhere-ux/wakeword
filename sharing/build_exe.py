@@ -226,13 +226,66 @@ def _build_zip(ctx=None, wake_word: str = "pepper") -> dict:
     }
 
 
+def _portable_readme(wake_word: str) -> str:
+    return f"""Voice recorder — helping train the wake word "{wake_word}"
+{'=' * 62}
+
+Thanks for helping out. This records short voice clips so a friend's voice
+assistant learns to recognise the word "{wake_word}" -- and, just as
+importantly, learns what is NOT it.
+
+Nothing is uploaded anywhere. Everything stays on this computer until you
+press "Send back", which makes one file for you to send however you like.
+
+
+TO START
+--------
+
+  Windows : double-click  run_collector.bat
+  Mac      : open a Terminal here and run  sh run_collector.sh
+  Linux    : sh run_collector.sh
+
+You need Python 3.9 or newer installed. The first run installs a few small
+packages and takes a minute.
+
+A window will open showing a QR code and a web address.
+
+
+TO RECORD FROM YOUR PHONE
+-------------------------
+
+  1. Make sure your phone is on the same Wi-Fi as this computer.
+  2. Scan the QR code with your phone's camera.
+  3. Your browser will warn that the connection is "not private".
+     Choose Advanced, then Proceed.
+
+     This is expected. Phone browsers only allow microphone access over
+     HTTPS, so the app makes its own certificate. It is generated on this
+     computer and never leaves it.
+
+  4. Work through the prompts. It takes about five minutes.
+
+
+TO SEND YOUR RECORDINGS BACK
+----------------------------
+
+  1. Have a quick listen on the "Check" tab and delete anything where you
+     coughed, got interrupted, or said the wrong thing. Bad clips hurt more
+     than missing ones.
+  2. Go to "Send back" and press the button.
+  3. Send the .pepperpack file it makes to whoever asked you to do this.
+
+Everything is saved in the "pepper-recordings" folder next to this file.
+"""
+
+
 def _instructions(name: str, portable: bool = False) -> list[str]:
     run = "Unzip it and run run_collector.bat" if portable else f"Double-click {name}"
     return [
         f"Send {name} to whoever is recording for you.",
         f"{run}. A window opens showing a QR code and a web address.",
         "They scan the QR with their phone (same Wi-Fi as their PC).",
-        "The browser warns the certificate is untrusted — Advanced, then Proceed. "
+        "The browser warns the certificate is untrusted: Advanced, then Proceed. "
         "This is expected: phone microphones only work over HTTPS.",
         "They work through the guided prompts, then press Export.",
         "They send you the .pepperpack file it produces.",

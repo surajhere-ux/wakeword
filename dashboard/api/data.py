@@ -13,7 +13,7 @@ import numpy as np
 from flask import Blueprint, jsonify, request, send_file
 
 from dashboard.state import get_state
-from data_store import CANDIDATE_TYPES, LABELS, TAGS
+from data_store import CANDIDATE_TYPES, LABEL_HELP, LABELS, TAGS
 from utils.logger import get_logger
 
 logger = get_logger("api.data")
@@ -33,13 +33,7 @@ def vocabulary():
         "labels": list(LABELS),
         "tags": list(TAGS),
         "candidate_types": list(CANDIDATE_TYPES),
-        "label_help": {
-            "wake_word": "Someone says the wake word. Trains as a positive.",
-            "hard_negative": "Speech or a sound that is NOT the wake word.",
-            "background": "Music, TV, or room tone. Also used as noise for augmentation.",
-            "ignore": "Unusable — clipped, empty, or the wrong wake word.",
-            "unreviewed": "Not judged yet.",
-        },
+        "label_help": LABEL_HELP,
     })
 
 

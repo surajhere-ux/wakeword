@@ -1,25 +1,43 @@
-"""REST blueprints backing the web UI.
+"""REST blueprints backing the web interface.
 
 Each module owns one screen's worth of endpoints and is mounted under
 ``/api/<name>``.
+
+Blueprints are imported lazily, on purpose. Several of them pull in PyTorch and
+ONNX Runtime; the collector app a contributor runs has neither, and it imports
+``dashboard.api.record`` for the prompt endpoints. Importing everything here
+would make the collector require the whole training stack.
 """
 
-from dashboard.api.data import bp as data_bp
-from dashboard.api.live import bp as live_bp
-from dashboard.api.models import bp as models_bp
-from dashboard.api.record import bp as record_bp
-from dashboard.api.settings import bp as settings_bp
-from dashboard.api.share import bp as share_bp
-from dashboard.api.train import bp as train_bp
+from __future__ import annotations
 
-ALL_BLUEPRINTS = (
-    live_bp,
-    data_bp,
-    record_bp,
-    train_bp,
-    models_bp,
-    share_bp,
-    settings_bp,
+BLUEPRINT_MODULES = (
+    "live",
+    "data",
+    "record",
+    "train",
+    "models",
+    "share",
+    "settings",
 )
 
-__all__ = ["ALL_BLUEPRINTS"]
+
+def all_blueprints() -> list:
+    """Import and return every blueprint. Called once by the app factory."""
+    from importlib import import_module
+
+    blueprints = []
+    for name in BLUEPRINT_MODULES:
+        module = import_module(f"dashboard.api.{name}")
+        blueprints.append(module.bp)
+    return blueprints
+
+
+def __getattr__(name: str):
+    # Kept so `from dashboard.api import ALL_BLUEPRINTS` still works.
+    if name == "ALL_BLUEPRINTS":
+        return all_blueprints()
+    raise AttributeError(name)
+
+
+__all__ = ["BLUEPRINT_MODULES", "all_blueprints"]

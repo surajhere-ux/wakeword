@@ -15,6 +15,7 @@ time.
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -25,20 +26,27 @@ import soundfile as sf
 from data_generator.augmentor import AudioAugmentor
 from data_generator.noise_corpus import NoiseCorpus
 from data_store import ClipRepository
+from jobs.runner import JobCancelled
 from utils.audio_utils import Frontend, frontend_from_config, load_config, pad_or_trim
 from utils.logger import get_logger
 
 logger = get_logger("data_gen.builder")
 
 
-@dataclass
+@dataclass(eq=False)
 class Source:
-    """One piece of source audio and how many variants to make from it."""
+    """One piece of source audio and how many variants to make from it.
+
+    ``weight`` is a relative share, not a count. Augmentation counts are
+    assigned later by :meth:`DatasetBuilder.balance`, which has to see every
+    source before it can hit a target class ratio.
+    """
 
     path: Optional[Path]
     label: int
     group: str
-    augmentations: int
+    weight: float = 1.0
+    augmentations: int = 0
     kind: str = "npy"           # npy | wav | synthetic
     audio: Optional[np.ndarray] = field(default=None, repr=False)
 
@@ -73,6 +81,12 @@ class DatasetBuilder:
         self.aug_per_sample = int(gen_cfg["augmentations_per_sample"])
         self.noise_only_count = int(bg_cfg.get("noise_only_negatives", 0))
 
+        configured = gen_cfg.get("workers", "auto")
+        if configured == "auto":
+            # Leave a couple of cores for the UI and the detector.
+            configured = max(1, (os.cpu_count() or 4) - 2)
+        self.workers = max(1, int(configured))
+
     # ------------------------------------------------------------------
     # Source collection
     # ------------------------------------------------------------------
@@ -86,11 +100,10 @@ class DatasetBuilder:
             if not directory.exists():
                 continue
             files = sorted(directory.glob("*.npy"))
-            augs = self.aug_per_sample if label == 1 else max(1, self.aug_per_sample // 2)
             for path in files:
                 parts = path.stem.split("_")
                 group = f"tts_{parts[1]}" if len(parts) > 1 else "tts_unknown"
-                sources.append(Source(path, label, group, augs, kind="npy"))
+                sources.append(Source(path, label, group, weight=1.0, kind="npy"))
             if ctx:
                 ctx.log(f"{len(files)} synthetic {folder} samples")
 
@@ -98,14 +111,14 @@ class DatasetBuilder:
             sources.extend(self._collect_repository_sources(ctx))
 
         noise_only = self.augmentor.noise_only_samples(self.noise_only_count, self.n_samples)
-        for i, audio in enumerate(noise_only):
+        for audio in noise_only:
             sources.append(
-                Source(None, 0, "noise_only", 0, kind="synthetic", audio=audio)
+                Source(None, 0, "noise_only", weight=0.0, kind="synthetic", audio=audio)
             )
         if noise_only and ctx:
             ctx.log(f"{len(noise_only)} noise-only negatives (music is never the wake word)")
 
-        return sources
+        return self.balance(sources, ctx)
 
     def _collect_repository_sources(self, ctx=None) -> list[Source]:
         """Real recordings, grouped by contributor so no speaker spans splits."""
@@ -122,16 +135,17 @@ class DatasetBuilder:
             counts[clip["label"]] = counts.get(clip["label"], 0) + 1
 
             # Real recordings are scarce next to tens of thousands of synthetic
-            # samples, so they are augmented harder to keep their influence.
+            # samples, so they carry more weight and get augmented harder. They
+            # are also the only audio from the room this will actually run in.
             if clip["label"] == "wake_word":
-                augs = self.aug_per_sample + 5
+                weight = 3.0
             elif clip["label"] == "background":
-                augs = max(1, self.aug_per_sample // 3)
+                weight = 1.5
             else:
-                augs = max(2, self.aug_per_sample // 2)
+                weight = 2.0
 
             group = f"live_{clip.get('contributor') or 'me'}"
-            sources.append(Source(path, label, group, augs, kind="wav"))
+            sources.append(Source(path, label, group, weight=weight, kind="wav"))
 
         if ctx:
             ctx.log(
@@ -140,6 +154,75 @@ class DatasetBuilder:
                 f"background: {counts['background']}"
             )
         return sources
+
+    # ------------------------------------------------------------------
+    # Class balance
+    # ------------------------------------------------------------------
+
+    def balance(self, sources: list[Source], ctx=None) -> list[Source]:
+        """Assign augmentation counts to hit the target negative:positive ratio.
+
+        The previous build produced 26.5k positives against 15.3k negatives --
+        1.7 positives for every negative -- because positives were augmented
+        10x and negatives 5x. A detector trained where the wake word is the
+        *common* case learns to say yes, which is precisely the failure mode
+        here. An always-on detector wants the opposite skew.
+        """
+        target_ratio = float(self.config["training"].get("target_neg_pos_ratio", 3.0))
+        budget = int(self.config["data_generation"].get("max_samples", 70_000))
+
+        positives = [s for s in sources if s.label == 1]
+        negatives = [s for s in sources if s.label == 0 and s.weight > 0]
+        fixed = [s for s in sources if s.label == 0 and s.weight <= 0]
+
+        if not positives or not negatives:
+            for source in sources:
+                source.augmentations = self.aug_per_sample
+            return sources
+
+        fixed_count = len(fixed)
+        want_positive = budget / (1.0 + target_ratio)
+        want_negative = max(0.0, budget - want_positive - fixed_count)
+
+        # With few source recordings, spending the whole budget would mean
+        # hundreds of near-identical variants of the same clip -- slow to build
+        # and no more informative than a few. Cap it, and let the ratio be met
+        # by scaling the other class down instead.
+        cap = int(self.config["data_generation"].get("max_augmentations_per_source", 40))
+
+        self._distribute(positives, want_positive, cap)
+        self._distribute(negatives, want_negative, cap)
+
+        # Re-check the ratio after capping and trim the over-represented side.
+        total_pos = sum(s.count for s in positives)
+        total_neg = sum(s.count for s in negatives) + fixed_count
+        if total_pos and total_neg / total_pos > target_ratio * 1.1:
+            self._distribute(negatives, max(0.0, total_pos * target_ratio - fixed_count), cap)
+        elif total_neg and total_pos > total_neg / max(target_ratio, 0.1):
+            self._distribute(positives, total_neg / target_ratio, cap)
+
+        total_pos = sum(s.count for s in positives)
+        total_neg = sum(s.count for s in negatives) + fixed_count
+
+        if ctx:
+            ctx.log(
+                f"Balanced to {total_neg / max(total_pos, 1):.1f} negatives per "
+                f"positive ({total_pos:,} positive / {total_neg:,} negative)"
+            )
+        logger.info(
+            "Balance: %d positive / %d negative (target ratio %.1f)",
+            total_pos, total_neg, target_ratio,
+        )
+        return sources
+
+    @staticmethod
+    def _distribute(sources: list[Source], target_total: float, cap: int = 40) -> None:
+        """Share ``target_total`` samples across sources by relative weight."""
+        total_weight = sum(s.weight for s in sources) or 1.0
+        for source in sources:
+            share = target_total * source.weight / total_weight
+            # Every source contributes its original, so augmentations is one less.
+            source.augmentations = max(0, min(cap, int(round(share)) - 1))
 
     # ------------------------------------------------------------------
     # Splitting
@@ -240,6 +323,21 @@ class DatasetBuilder:
 
         return pad_or_trim(np.asarray(audio, dtype=np.float32), self.n_samples)
 
+    def _render(self, source: Source) -> Optional[np.ndarray]:
+        """Every variant of one source, as ``(n, frames, mels, 1)`` features."""
+        audio = self._load_source_audio(source)
+        if audio is None:
+            return None
+
+        variants = [audio]
+        if source.augmentations:
+            variants.extend(
+                self.augmentor.generate_augmented_batch(
+                    audio, n=source.augmentations, is_positive=source.label == 1
+                )
+            )
+        return np.stack([self.frontend.model_input(v) for v in variants])
+
     def build_split(self, name: str, sources: list[Source], ctx=None) -> dict:
         """Write one split straight into memory-mapped arrays."""
         total = sum(s.count for s in sources)
@@ -256,35 +354,33 @@ class DatasetBuilder:
         labels = np.zeros(total, dtype=np.int32)
 
         written = 0
-        for i, source in enumerate(sources):
-            if ctx is not None:
-                ctx.check_cancelled()
 
-            audio = self._load_source_audio(source)
-            if audio is None:
-                continue
+        def store(source: Source, rendered: Optional[np.ndarray]) -> None:
+            nonlocal written
+            if rendered is None:
+                return
+            room = min(len(rendered), total - written)
+            if room <= 0:
+                return
+            features[written:written + room] = rendered[:room]
+            labels[written:written + room] = source.label
+            written += room
 
-            variants = [audio]
-            if source.augmentations:
-                variants.extend(
-                    self.augmentor.generate_augmented_batch(
-                        audio, n=source.augmentations, is_positive=source.label == 1
-                    )
-                )
-
-            for variant in variants:
-                if written >= total:
-                    break
-                features[written] = self.frontend.model_input(variant)
-                labels[written] = source.label
-                written += 1
-
-            if ctx is not None and (i % 25 == 0 or i == len(sources) - 1):
+        def report(done: int) -> None:
+            if ctx is not None and (done % 25 == 0 or done == len(sources)):
                 ctx.progress(
-                    (i + 1) / len(sources),
+                    done / len(sources),
                     f"features:{name}",
-                    f"{name}: {written}/{total} samples",
+                    f"{name}: {written:,}/{total:,} samples",
                 )
+
+        if self.workers > 1:
+            remaining = self._build_parallel(sources, store, report, ctx)
+            if remaining:
+                logger.info("Finishing %d sources serially", len(remaining))
+                self._build_serial(remaining, store, report, ctx, offset=len(sources) - len(remaining))
+        else:
+            self._build_serial(sources, store, report, ctx)
 
         features.flush()
         del features
@@ -310,6 +406,75 @@ class DatasetBuilder:
                 f"({stats['positive']} positive / {stats['negative']} negative)"
             )
         return stats
+
+    def _build_serial(self, sources, store, report, ctx, offset: int = 0) -> None:
+        for i, source in enumerate(sources):
+            if ctx is not None:
+                ctx.check_cancelled()
+            try:
+                store(source, self._render(source))
+            except Exception as exc:
+                logger.warning("Rendering %s failed: %s", source.path, exc)
+            report(offset + i + 1)
+
+    def _build_parallel(self, sources, store, report, ctx) -> list[Source]:
+        """Render sources across processes; returns whatever was not rendered.
+
+        Augmentation and feature extraction are pure per-source work, so this
+        scales nearly linearly. The parent does all the writing, so the
+        memory-mapped file has a single writer.
+
+        A process pool cannot always start -- a frozen executable, a restricted
+        environment, or a ``__main__`` that cannot be re-imported under Windows
+        spawn will all break it. Rather than failing the build, the unrendered
+        remainder is handed back to be finished serially.
+        """
+        from concurrent.futures import BrokenExecutor, ProcessPoolExecutor, as_completed
+
+        done = 0
+        # Tracked by index: Source holds a NumPy array, so equality-based
+        # membership would compare arrays and blow up.
+        outstanding = set(range(len(sources)))
+
+        try:
+            with ProcessPoolExecutor(
+                max_workers=self.workers,
+                initializer=_worker_init,
+                initargs=(self.config_path,),
+            ) as executor:
+                # Chunked so cancellation takes effect promptly and the
+                # in-flight result memory stays bounded.
+                chunk_size = max(self.workers * 4, 32)
+
+                for start in range(0, len(sources), chunk_size):
+                    if ctx is not None:
+                        ctx.check_cancelled()
+
+                    futures = {
+                        executor.submit(_worker_render, sources[i]): i
+                        for i in range(start, min(start + chunk_size, len(sources)))
+                    }
+                    for future in as_completed(futures):
+                        index = futures[future]
+                        try:
+                            store(sources[index], future.result())
+                        except Exception as exc:
+                            logger.warning(
+                                "Rendering %s failed: %s", sources[index].path, exc
+                            )
+                        outstanding.discard(index)
+                        done += 1
+                        report(done)
+
+        except JobCancelled:
+            raise
+        except (BrokenExecutor, OSError, RuntimeError, ImportError) as exc:
+            logger.warning(
+                "Worker processes unavailable (%s); falling back to a serial build",
+                type(exc).__name__,
+            )
+
+        return [sources[i] for i in sorted(outstanding)]
 
     # ------------------------------------------------------------------
     # Orchestration
@@ -392,3 +557,26 @@ class DatasetBuilder:
         """Synthesize, then build. Used by the wake-word change wizard."""
         synth = await self.synthesize(ctx)
         return {"synthesis": synth, "dataset": self.build(ctx)}
+
+
+# ---------------------------------------------------------------------------
+# Worker-process entry points
+#
+# Each worker builds its own front-end and augmentor once, then renders
+# sources on demand. Module-level so they are picklable on Windows spawn.
+# ---------------------------------------------------------------------------
+
+_WORKER: Optional["DatasetBuilder"] = None
+
+
+def _worker_init(config_path: str) -> None:
+    global _WORKER
+    from utils.runtime import configure_threads
+
+    # Each worker gets one BLAS thread; the parallelism is across processes.
+    configure_threads(1)
+    _WORKER = DatasetBuilder(config_path, repo=None)
+
+
+def _worker_render(source: Source) -> Optional[np.ndarray]:
+    return _WORKER._render(source)
